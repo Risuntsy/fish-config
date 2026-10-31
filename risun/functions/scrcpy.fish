@@ -5,5 +5,5 @@ end
 
 
 function scrcpy
-    command scrcpy --no-mouse-hover --stay-awake $argv
+    command scrcpy --no-mouse-hover $argv
 end
