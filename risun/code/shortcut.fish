@@ -214,6 +214,11 @@ _define_config_shortcut \
     --code-profile web
 
 _define_config_shortcut \
+    --name cmd \
+    --path ~/.commandcode \
+    --code-profile web
+
+_define_config_shortcut \
     --name pi \
     --path ~/.pi/agent \
     --mkdir \
