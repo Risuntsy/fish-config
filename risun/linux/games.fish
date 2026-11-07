@@ -207,7 +207,9 @@ function _game_run --description "Launch a Proton game via umu-run, directly or 
             $env_vars \
             $command))
         set -l started (date +%s)
-        env WLR_BACKENDS=$backend \
+        # Daily sessions must not publish their display to the systemd/D-Bus
+        # activation environment: services would then open windows inside them.
+        env WLR_BACKENDS=$backend LABWC_UPDATE_ACTIVATION_ENV=0 \
             labwc \
             --session "$session_command"
         set -l game_status $status
