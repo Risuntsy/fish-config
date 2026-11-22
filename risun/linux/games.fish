@@ -656,9 +656,9 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
         return
     end
 
-    set -l run_args --gameid umu-arknights-endfield
+    set -l run_args --gameid umu-endfield
     if test "$name" = hypergryph_launcher_daily
-        set run_args --labwc --disable-wayland
+        set -a run_args --labwc --disable-wayland
     end
 
     set -l launcher_dir "$prefix/drive_c/Program Files/Hypergryph Launcher"
