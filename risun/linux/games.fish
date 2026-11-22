@@ -363,6 +363,7 @@ function _wuwa_run --description "Launch Wuthering Waves with a swapped save dir
         --name wuwa \
         --exe "$HOME/Games/.bin/wuwa/Wuthering Waves.exe" \
         --cwd "$HOME/Games/.bin/wuwa" \
+        --gameid umu-3513350 \
         $session_args \
         $argv \
         -krqlv=hd \
