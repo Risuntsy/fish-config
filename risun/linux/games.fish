@@ -386,7 +386,6 @@ function _wuwa_run --description "Launch Wuthering Waves with a swapped save dir
         --name wuwa \
         --exe "$HOME/Games/.bin/wuwa/Wuthering Waves.exe" \
         --cwd "$HOME/Games/.bin/wuwa" \
-        --env SteamOS=1 \
         $session_args \
         $argv \
         -krqlv=hd \
@@ -429,7 +428,6 @@ function wuwa_bs --description "Launch the WuWa BS launcher in the Wuthering Wav
         --exe "$launcher_dir/3.6.1.exe" \
         --prefix "$HOME/Games/wuwa" \
         --cwd "$launcher_dir" \
-        --env SteamOS=1 \
         --machine-id-file "$launcher_dir/.wine-machine-id" \
         $argv
 end
