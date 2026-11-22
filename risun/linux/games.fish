@@ -587,7 +587,8 @@ function _hypergryph_launcher_download --description "Download the latest offici
     set -l dl_cmd
     if command -q aria2c
         set dl_cmd aria2c --allow-overwrite=true --auto-file-renaming=false \
-            --continue=false -x 8 -s 8 -k 1M \
+            --continue=false --console-log-level=warn --summary-interval=0 \
+            --download-result=hide -x 8 -s 8 -k 1M \
             -d "$cache_dir" -o (path basename -- "$tmp") "$url"
     else
         set dl_cmd curl -fL --progress-bar -o "$tmp" "$url"
