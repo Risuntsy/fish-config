@@ -37,8 +37,8 @@ end
 set -l hypergryph_action '__fish_seen_argument -l install -l kill'
 for launcher in hypergryph_launcher hypergryph_launcher_daily
     # No condition on --install: it would also hide the .exe paths after the flag.
-    complete -c $launcher -l install -d "Extract a Hypergryph installer .exe into the prefix" \
-        -r -F -a '(__fish_complete_suffix .exe)'
+    complete -c $launcher -l install -d "Download and run the Hypergryph installer (or a local .exe)" \
+        -F -a '(__fish_complete_suffix .exe)'
     complete -c $launcher -n "not $hypergryph_action" -l kill -d "Kill the launcher's wineserver"
     complete -c $launcher -l session-id -r -d "Register the nested labwc session by ID"
 end

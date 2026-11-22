@@ -562,72 +562,34 @@ end
 
 # --- Hypergryph Launcher ----------------------------------------------------
 
-# The installer is an NSIS archive, so its payload is extracted directly
-# instead of running it under Wine.
-function _hypergryph_launcher_install --description "Extract a Hypergryph installer exe into a WINEPREFIX"
-    argparse 'installer=' 'prefix=' -- $argv
+function _hypergryph_launcher_download --description "Download the latest official Hypergryph Launcher installer"
+    set -l cache_home $XDG_CACHE_HOME
+    test -n "$cache_home"; or set cache_home $HOME/.cache
+    set -l cache_dir "$cache_home/games"
+    mkdir -p "$cache_dir"
     or return 1
 
-    set -l installer $_flag_installer
+    # Keep the installer under $HOME: pressure-vessel isolates /tmp, so umu-run
+    # cannot see files downloaded there.
+    set -l dest "$cache_dir/HypergryphLauncher.exe"
+    set -l tmp "$dest.part"
+    set -l url "https://launcher.hypergryph.com/launcher/get_latest_launcher?appcode=abYeZZ16BPluCFyT&channel=1&sub_channel=1"
 
-    if not test -f $installer
-        echo "hypergryph_launcher: installer not found at: $installer" >&2
+    echo "hypergryph_launcher: downloading official installer to: $dest" >&2
+    if not curl -fL --progress-bar -o "$tmp" "$url"
+        rm -f "$tmp"
+        echo "hypergryph_launcher: failed to download installer" >&2
         return 1
     end
 
-    set -l prefix $_flag_prefix
-    set -l install_dir "$prefix/drive_c/Program Files/Hypergryph Launcher"
-
-    if not command -q 7z
-        echo "hypergryph_launcher: 7z is required to extract the NSIS payload" >&2
-        return 1
-    end
-
-    set -l tmpdir (mktemp -d)
-    if test -z "$tmpdir"
-        echo "hypergryph_launcher: failed to create temporary directory" >&2
-        return 1
-    end
-
-    7z x -y -bso0 -bsp0 "$installer" "-o$tmpdir" '$0/*'
-    set -l extract_status $status
-    if test $extract_status -ne 0
-        rm -rf "$tmpdir"
-        return $extract_status
-    end
-
-    set -l payload_dir "$tmpdir/\$0"
-    if not test -d "$payload_dir"
-        rm -rf "$tmpdir"
-        echo "hypergryph_launcher: installer payload not found in archive" >&2
-        return 1
-    end
-
-    set -l version_dir
-    for candidate in "$payload_dir"/*
-        if test -f "$candidate/Launcher.exe"; and test -f "$candidate/Games.exe"
-            set version_dir $candidate
-            break
-        end
-    end
-
-    if test -z "$version_dir"
-        rm -rf "$tmpdir"
-        echo "hypergryph_launcher: Launcher.exe and Games.exe not found in installer payload" >&2
-        return 1
-    end
-
-    rm -rf "$install_dir"
-    mkdir -p "$install_dir"
-    cp -a "$payload_dir/." "$install_dir/"
-    cp -f "$version_dir/Launcher.exe" "$install_dir/Launcher.exe"
-    rm -rf "$tmpdir"
-
-    echo "hypergryph_launcher: installed Hypergryph Launcher "(basename "$version_dir")" to: $install_dir"
+    mv -f "$tmp" "$dest"
+    or return 1
+    echo "$dest"
 end
 
 # With no action flag this launches the launcher. --install and --kill each do
-# only their own job and are exclusive.
+# only their own job and are exclusive. --install downloads the latest official
+# installer when no .exe path is given, then runs it in the prefix.
 function _hypergryph_launcher_run --description "Install, launch, or kill a Hypergryph launcher prefix"
     set -l name $argv[1]
     set -l prefix $argv[2]
@@ -635,7 +597,7 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
 
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    argparse --ignore-unknown --exclusive install,kill 'install=' 'kill' 'proton=' -- $argv
+    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' -- $argv
     or return 1
 
     set -l proton ge
@@ -646,9 +608,37 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
         return
     end
 
-    if test -n "$_flag_install"
-        _hypergryph_launcher_install --installer "$_flag_install" --prefix "$prefix"
-        return
+    set -l launcher_dir "$prefix/drive_c/Program Files/Hypergryph Launcher"
+    set -l exe "$launcher_dir/Launcher.exe"
+    set -l cwd_args --cwd "$launcher_dir"
+    set -l install_run_args
+
+    if set -q _flag_install
+        set -l installer $_flag_install
+        if test -z "$installer"; and test (count $argv) -ge 1; and string match -qir '\.exe$' -- $argv[1]
+            set installer $argv[1]
+            set -e argv[1]
+        end
+
+        if test -z "$installer"
+            set installer (_hypergryph_launcher_download)
+            or return 1
+            # Pass the downloaded path to the detached rerun so it does not download again.
+            set -l rerun_args
+            for arg in $launch_args
+                if test "$arg" = --install
+                    set -a rerun_args "--install=$installer"
+                else
+                    set -a rerun_args $arg
+                end
+            end
+            set launch_args $rerun_args
+        end
+
+        set exe (path resolve -- "$installer")
+        set cwd_args
+        # Installers need no GameMode, run better on X11, and can use host 64-bit libraries.
+        set install_run_args --disable-gamemode --disable-wayland --env PROTON_USE_WOW64=1
     end
 
     if not contains -- --wait $launch_args
@@ -661,14 +651,14 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
         set -a run_args --labwc --disable-wayland
     end
 
-    set -l launcher_dir "$prefix/drive_c/Program Files/Hypergryph Launcher"
     _game_run \
         --name "$name" \
-        --exe "$launcher_dir/Launcher.exe" \
+        --exe "$exe" \
         --prefix "$prefix" \
         --proton "$proton" \
-        --cwd "$launcher_dir" \
+        $cwd_args \
         $run_args \
+        $install_run_args \
         $argv
 end
 
