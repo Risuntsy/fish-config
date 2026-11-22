@@ -42,30 +42,15 @@ function _game_detach --description "Rerun a game launcher with --wait, detached
     echo "$name: started in background, log: $log"
 end
 
-# In-place updates to "* Latest" Proton folders leave an older files/share/default_pfx
-# behind. New prefixes then copy that stale template while stamping the newer wine.inf
-# mtime into .update-timestamp, so wineboot skips wine.inf and misses new services
-# (such as SamSs / lsass.exe required by ACE). Clear stale default_pfx templates and
-# force wineboot to re-run wine.inf on existing prefixes missing SamSs.
-function _game_refresh_stale_prefix --description "Clear stale Proton default_pfx templates and refresh prefixes missing SamSs"
+# Proton builds that ship an older default_pfx template (e.g. without SamSs) stamp
+# the newer wine.inf mtime into .update-timestamp when creating a prefix, so wineboot
+# skips wine.inf and never registers SamSs (lsass.exe, required by ACE). Reset
+# .update-timestamp to 0 on any prefix missing SamSs so wineboot runs wine.inf.
+function _game_refresh_stale_prefix --description "Refresh a prefix via wine.inf when SamSs is missing"
     set -l proton $argv[1]
     set -l prefix $argv[2]
     set -l wine_inf "$proton/files/share/wine/wine.inf"
     test -f "$wine_inf"; or return 0
-
-    set -l default_pfx "$proton/files/share/default_pfx"
-    if test -d "$default_pfx"; and test -w (path dirname -- "$default_pfx")
-        set -l wine_inf_mtime (stat -c '%Y' "$wine_inf" 2>/dev/null)
-        set -l default_ts 0
-        if test -f "$default_pfx/.update-timestamp"
-            set -l raw_ts (string trim -- (cat "$default_pfx/.update-timestamp" 2>/dev/null))
-            string match -qr '^[0-9]+$' -- "$raw_ts"; and set default_ts $raw_ts
-        end
-        if string match -qr '^[0-9]+$' -- "$wine_inf_mtime"; and test "$wine_inf_mtime" -gt "$default_ts"
-            echo "game_proton: removing stale default_pfx in $proton" >&2
-            rm -rf "$default_pfx"
-        end
-    end
 
     if test -f "$prefix/system.reg"
         and grep -q '^\[SamSsService\]' "$wine_inf"
