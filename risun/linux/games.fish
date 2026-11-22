@@ -600,7 +600,7 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
     argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' -- $argv
     or return 1
 
-    set -l proton ge
+    set -l proton $DEFAULT_GAME_PROTON
     test -n "$_flag_proton"; and set proton $_flag_proton
 
     if set -q _flag_kill
