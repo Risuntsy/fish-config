@@ -24,9 +24,21 @@ function _game_detach --description "Rerun a game launcher with --wait, detached
     or return 1
 
     set -l log $log_dir/$name.log
-    setsid --fork fish --command (string join -- ' ' (string escape -- $argv[1] --wait $argv[2..])) \
-        </dev/null >$log 2>&1
-    or return 1
+    set -l lock $log_dir/$name.lock
+    set -l cmd (string join -- ' ' (string escape -- $argv[1] --wait $argv[2..]))
+    set -l log_escaped (string escape -- $log)
+
+    # Hold the lock across setsid --fork so the detached session owns it until exit;
+    # redirect inside the child so a rejected launch never truncates the active log.
+    flock -n -E 75 "$lock" setsid --fork fish --command "$cmd >$log_escaped 2>&1" </dev/null
+    set -l detach_status $status
+    if test $detach_status -eq 75
+        echo "$name: already running (lock: $lock)" >&2
+        return 1
+    end
+    if test $detach_status -ne 0
+        return $detach_status
+    end
     echo "$name: started in background, log: $log"
 end
 
