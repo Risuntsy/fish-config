@@ -635,11 +635,14 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
 
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    argparse --ignore-unknown --exclusive install,kill 'install=' 'kill' -- $argv
+    argparse --ignore-unknown --exclusive install,kill 'install=' 'kill' 'proton=' -- $argv
     or return 1
 
+    set -l proton ge
+    test -n "$_flag_proton"; and set proton $_flag_proton
+
     if set -q _flag_kill
-        _game_kill --prefix "$prefix" $argv
+        _game_kill --prefix "$prefix" --proton "$proton" $argv
         return
     end
 
@@ -663,6 +666,7 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
         --name "$name" \
         --exe "$launcher_dir/Launcher.exe" \
         --prefix "$prefix" \
+        --proton "$proton" \
         --cwd "$launcher_dir" \
         $run_args \
         $argv
