@@ -276,6 +276,23 @@ function wineserver_kill --description "Kill the wineserver for the current PROT
     env WINEPREFIX="$WINEPREFIX" $wineserver -k
 end
 
+function _game_normalize_kill_flag --description "Rewrite standalone -k before -- to --kill without splitting single-dash game flags"
+    set -l seen_sep 0
+    for arg in $argv
+        if test $seen_sep -eq 0
+            if test "$arg" = --
+                set seen_sep 1
+                printf '%s\0' --
+                continue
+            else if test "$arg" = -k
+                printf '%s\0' --kill
+                continue
+            end
+        end
+        printf '%s\0' "$arg"
+    end
+end
+
 function _game_kill --description "Kill the wineserver for a game prefix"
     argparse 'prefix=' 'proton=' -- $argv
     or return 1
@@ -401,16 +418,28 @@ function _wuwa_run --description "Launch Wuthering Waves with a swapped save dir
         $csharp_args
 end
 
-function wuwa --description "Launch Wuthering Waves via umu-run"
-    if not contains -- --wait $argv
-        _game_detach wuwa $argv
+function wuwa --description "Launch or stop Wuthering Waves via umu-run"
+    set -l launch_args $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    argparse --ignore-unknown \
+        'kill' \
+        'proton=' \
+        'enable-dx11' \
+        -- $norm_args
+    or return 1
+
+    set -l proton_args
+    test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
+
+    if set -q _flag_kill
+        _game_kill --prefix "$HOME/Games/wuwa" $proton_args
         return
     end
 
-    argparse --ignore-unknown \
-        'enable-dx11' \
-        -- $argv
-    or return 1
+    if not contains -- --wait $launch_args
+        _game_detach wuwa $launch_args
+        return
+    end
 
     # dx11 is off by default here
     set -l dx11_args
@@ -418,21 +447,34 @@ function wuwa --description "Launch Wuthering Waves via umu-run"
 
     _wuwa_run --config-base "$HOME/Games/.config/wuwa" \
         --prefix "$HOME/Games/wuwa" \
+        $proton_args \
         $argv \
         $dx11_args
 end
 
-function wuwa_daily --description "Launch Wuthering Waves daily inside a labwc session"
-    if not contains -- --wait $argv
-        _game_detach wuwa_daily $argv
+function wuwa_daily --description "Launch or stop Wuthering Waves daily inside a labwc session"
+    set -l launch_args $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    argparse --ignore-unknown \
+        'kill' \
+        'proton=' \
+        'enable-dx11' \
+        'session-id=' \
+        -- $norm_args
+    or return 1
+
+    set -l proton_args
+    test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
+
+    if set -q _flag_kill
+        _game_kill --prefix "$HOME/Games/wuwa_daily" $proton_args
         return
     end
 
-    argparse --ignore-unknown \
-        'enable-dx11' \
-        'session-id=' \
-        -- $argv
-    or return 1
+    if not contains -- --wait $launch_args
+        _game_detach wuwa_daily $launch_args
+        return
+    end
 
     # dx11 is off by default here
     set -l dx11_args
@@ -447,6 +489,7 @@ function wuwa_daily --description "Launch Wuthering Waves daily inside a labwc s
         --prefix "$HOME/Games/wuwa_daily" \
         --labwc \
         --disable-wayland \
+        $proton_args \
         $session_args \
         $argv \
         $dx11_args
@@ -525,8 +568,9 @@ end
 function wuwa_launcher --description "Install, patch, restore, launch, or kill the official Wuthering Waves launcher"
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
     argparse --ignore-unknown --exclusive install,patch,restore,kill \
-        'install=' 'patch' 'restore' 'kill' 'launcher-dir=' 'proton=' -- $argv
+        'install=' 'patch' 'restore' 'kill' 'launcher-dir=' 'proton=' -- $norm_args
     or return 1
 
     set -l prefix "$HOME/Games/wuwa_launcher"
@@ -642,7 +686,8 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
 
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' -- $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' -- $norm_args
     or return 1
 
     set -l proton ge
@@ -726,7 +771,8 @@ end
 function re1999 --description "Install, launch, or kill Reverse: 1999 via umu-run"
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    argparse --ignore-unknown --exclusive install,kill 'install=' 'kill' 'proton=' -- $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    argparse --ignore-unknown --exclusive install,kill 'install=' 'kill' 'proton=' -- $norm_args
     or return 1
 
     set -l prefix "$HOME/Games/re1999"
@@ -769,9 +815,22 @@ end
 
 # --- Naraka: Bladepoint ------------------------------------------------------
 
-function naraka --description "Launch Naraka: Bladepoint via umu-run"
-    if not contains -- --wait $argv
-        _game_detach naraka $argv
+function naraka --description "Launch or stop Naraka: Bladepoint via umu-run"
+    set -l launch_args $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    argparse --ignore-unknown 'kill' 'proton=' -- $norm_args
+    or return 1
+
+    set -l proton_args
+    test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
+
+    if set -q _flag_kill
+        _game_kill --prefix "$HOME/Games/naraka" $proton_args
+        return
+    end
+
+    if not contains -- --wait $launch_args
+        _game_detach naraka $launch_args
         return
     end
 
@@ -780,6 +839,7 @@ function naraka --description "Launch Naraka: Bladepoint via umu-run"
         --exe "$HOME/Games/.bin/Naraka/LauncherGame.exe" \
         --prefix "$HOME/Games/naraka" \
         --cwd "$HOME/Games/.bin/Naraka" \
+        $proton_args \
         $argv
 end
 
@@ -789,9 +849,22 @@ end
 
 # --- Alice In Cradle ---------------------------------------------------------
 
-function alice_in_cradle --description "Launch Alice In Cradle via umu-run"
-    if not contains -- --wait $argv
-        _game_detach alice_in_cradle $argv
+function alice_in_cradle --description "Launch or stop Alice In Cradle via umu-run"
+    set -l launch_args $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    argparse --ignore-unknown 'kill' 'proton=' -- $norm_args
+    or return 1
+
+    set -l proton_args
+    test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
+
+    if set -q _flag_kill
+        _game_kill --prefix "$HOME/Games/alice_in_cradle" $proton_args
+        return
+    end
+
+    if not contains -- --wait $launch_args
+        _game_detach alice_in_cradle $launch_args
         return
     end
 
@@ -801,6 +874,7 @@ function alice_in_cradle --description "Launch Alice In Cradle via umu-run"
         --prefix "$HOME/Games/alice_in_cradle" \
         --cwd "$HOME/Games/.bin/AliceInCradle" \
         --disable-gamemode \
+        $proton_args \
         $argv
 end
 
@@ -821,7 +895,8 @@ end
 function symphonic_rain --description "Set up, launch, or stop Symphonic Rain"
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    argparse --ignore-unknown --exclusive setup,kill 'setup=?' 'kill' 'proton=' -- $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    argparse --ignore-unknown --exclusive setup,kill 'setup=?' 'kill' 'proton=' -- $norm_args
     or return 1
 
     set -l game_dir "$HOME/Games/.bin/Symphonic Rain"
