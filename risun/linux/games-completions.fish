@@ -1,5 +1,5 @@
 # Loaded by risun/import.fish with the other Linux configuration files.
-for game in alice_in_cradle hypergryph_launcher hypergryph_launcher_daily naraka re1999 wuwa wuwa_bs wuwa_daily
+for game in alice_in_cradle hypergryph_launcher hypergryph_launcher_daily naraka re1999 wuwa wuwa_daily
     set -l labwc_only " (labwc only)"
     set -l headless_only " (headless labwc only)"
     if contains -- $game hypergryph_launcher_daily wuwa_daily
