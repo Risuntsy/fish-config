@@ -563,28 +563,41 @@ end
 # --- Hypergryph Launcher ----------------------------------------------------
 
 function _hypergryph_launcher_download --description "Download the latest official Hypergryph Launcher installer"
-    set -l cache_home $XDG_CACHE_HOME
-    test -n "$cache_home"; or set cache_home $HOME/.cache
-    set -l cache_dir "$cache_home/games"
+    set -l dest $argv[1]
+    set -l cache_dir (path dirname -- "$dest")
     mkdir -p "$cache_dir"
     or return 1
 
-    # Keep the installer under $HOME: pressure-vessel isolates /tmp, so umu-run
-    # cannot see files downloaded there.
-    set -l dest "$cache_dir/HypergryphLauncher.exe"
     set -l tmp "$dest.part"
+    set -l lock "$dest.lock"
     set -l url "https://launcher.hypergryph.com/launcher/get_latest_launcher?appcode=abYeZZ16BPluCFyT&channel=1&sub_channel=1"
 
+    set -l dl_cmd
+    if command -q aria2c
+        set dl_cmd aria2c --allow-overwrite=true --auto-file-renaming=false \
+            --continue=false -x 8 -s 8 -k 1M \
+            -d "$cache_dir" -o (path basename -- "$tmp") "$url"
+    else
+        set dl_cmd curl -fL --progress-bar -o "$tmp" "$url"
+    end
+
     echo "hypergryph_launcher: downloading official installer to: $dest" >&2
-    if not curl -fL --progress-bar -o "$tmp" "$url"
-        rm -f "$tmp"
-        echo "hypergryph_launcher: failed to download installer" >&2
+    # Run directly in the foreground (not inside command substitution) so Ctrl-C
+    # reaches the downloader immediately; flock prevents concurrent downloads.
+    flock -n -E 75 "$lock" $dl_cmd
+    set -l dl_status $status
+    if test $dl_status -eq 75
+        echo "hypergryph_launcher: another download is already in progress" >&2
         return 1
+    end
+    if test $dl_status -ne 0
+        rm -f "$tmp" "$tmp.aria2"
+        echo "hypergryph_launcher: failed to download installer" >&2
+        return $dl_status
     end
 
     mv -f "$tmp" "$dest"
     or return 1
-    echo "$dest"
 end
 
 # With no action flag this launches the launcher. --install and --kill each do
@@ -621,8 +634,13 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
         end
 
         if test -z "$installer"
-            set installer (_hypergryph_launcher_download)
-            or return 1
+            set -l cache_home $XDG_CACHE_HOME
+            test -n "$cache_home"; or set cache_home $HOME/.cache
+            # Keep the installer under $HOME: pressure-vessel isolates /tmp, so
+            # umu-run cannot see files downloaded there.
+            set installer "$cache_home/games/HypergryphLauncher.exe"
+            _hypergryph_launcher_download "$installer"
+            or return $status
             # Pass the downloaded path to the detached rerun so it does not download again.
             set -l rerun_args
             for arg in $launch_args
