@@ -36,28 +36,83 @@ end
 
 
 function rm
-    set filtered_argv
+    set -l force 0
+    set -l verbose 0
+    set -l end_of_options 0
+    set -l operands
+
     for arg in $argv
+        if test $end_of_options -eq 1
+            set -a operands $arg
+            continue
+        end
+
         switch $arg
-            case '-r' '-R' '-f' '-rf' '-fr'
+            case '--'
+                set end_of_options 1
+            case '--force'
+                set force 1
+            case '--verbose'
+                set verbose 1
+            case '--recursive' '--dir'
                 # skip these options
-            case '*'
-                if test -e $arg; or test -L $arg
-                    set filtered_argv $filtered_argv $arg
+            case '-*'
+                if string match -qr '^-[rRfdv]+$' -- $arg
+                    if string match -q '*f*' -- $arg
+                        set force 1
+                    end
+                    if string match -q '*v*' -- $arg
+                        set verbose 1
+                    end
+                else
+                    set -a operands $arg
                 end
+            case '*'
+                set -a operands $arg
         end
     end
 
-    if test -z "$filtered_argv"
-        echo "rm: missing operand"
+    if test (count $operands) -eq 0
+        if test $force -eq 1
+            return 0
+        end
+        echo "rm: missing operand" >&2
         return 1
     end
 
+    set -l existing_targets
+    set -l missing_targets
+    for target in $operands
+        if test -e "$target"; or test -L "$target"
+            set -a existing_targets $target
+        else
+            set -a missing_targets $target
+        end
+    end
+
+    set -l exit_status 0
+    if test $force -eq 0
+        for target in $missing_targets
+            echo "rm: cannot remove '$target': No such file or directory" >&2
+            set exit_status 1
+        end
+    end
+
+    if test (count $existing_targets) -eq 0
+        return $exit_status
+    end
+
     if command --query trash
-        trash $filtered_argv
+        set -l trash_opts
+        if test $verbose -eq 1
+            set -a trash_opts -v
+        end
+        command trash $trash_opts -- $existing_targets; or set exit_status $status
     else
-        echo "trash not found, do nothing"
+        echo "trash not found, do nothing" >&2
         return 1
     end
+
+    return $exit_status
 end
 
