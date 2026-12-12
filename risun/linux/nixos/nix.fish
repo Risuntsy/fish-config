@@ -1,5 +1,5 @@
 function nixos_rebuild_switch
-    pushd ~/DEV/dotfiles/nix/
+    pushd ~/DEV/setup/dotfiles/nix/
     ./rebuild.sh
     popd
 end

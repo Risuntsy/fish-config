@@ -116,27 +116,27 @@ end
 
 _define_config_shortcut \
     --name dotfile \
-    --path ~/DEV/dotfiles \
+    --path ~/DEV/setup/dotfiles \
     --code-profile web
 
 _define_config_shortcut \
     --name nix \
-    --path ~/DEV/dotfiles/nix \
+    --path ~/DEV/setup/dotfiles/nix \
     --code-profile common
 
 _define_config_shortcut \
     --name arch \
-    --path ~/DEV/scripts/system-setup/arch \
+    --path ~/DEV/setup/scripts/system-setup/arch \
     --code-profile common
 
 _define_config_shortcut \
     --name fedora \
-    --path ~/DEV/scripts/system-setup/fedora \
+    --path ~/DEV/setup/scripts/system-setup/fedora \
     --code-profile common
 
 _define_config_shortcut \
     --name cachyos \
-    --path ~/DEV/scripts/system-setup/cachyos \
+    --path ~/DEV/setup/scripts/system-setup/cachyos \
     --code-profile common
 
 _define_config_shortcut \
@@ -146,17 +146,17 @@ _define_config_shortcut \
 
 _define_config_shortcut \
     --name proxy \
-    --path ~/DEV/scripts/infrastructure/proxy \
+    --path ~/DEV/setup/scripts/infrastructure/proxy \
     --code-profile web
 
 _define_config_shortcut \
     --name ai_proxy \
-    --path ~/DEV/scripts/infrastructure/ai-proxy \
+    --path ~/DEV/setup/scripts/infrastructure/ai-proxy \
     --code-profile web
 
 _define_config_shortcut \
     --name scripts \
-    --path ~/DEV/scripts \
+    --path ~/DEV/setup/scripts \
     --code-profile web
 
 _define_config_shortcut \
