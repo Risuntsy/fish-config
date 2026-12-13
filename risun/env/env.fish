@@ -10,7 +10,6 @@ for tool_bin in \
     "$BUN_INSTALL/bin" \
     "$HOME/go/bin" \
     "$HOME/.local/share/flutter/bin" \
-    "$HOME/.opencode/bin" \
     "$HOME/App/.bin"
     if test -d "$tool_bin"; and not contains -- "$tool_bin" $PATH
         fish_add_path --global "$tool_bin"

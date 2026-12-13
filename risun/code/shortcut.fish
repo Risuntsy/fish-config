@@ -183,11 +183,6 @@ if _is_linux
 end
 
 _define_config_shortcut \
-    --name opencode \
-    --path ~/.config/opencode \
-    --code-profile web
-
-_define_config_shortcut \
     --name antigravity_cli \
     --path ~/.gemini/antigravity-cli \
     --code-profile web
@@ -211,11 +206,6 @@ _define_config_shortcut \
 _define_config_shortcut \
     --name claude \
     --path ~/.claude \
-    --code-profile web
-
-_define_config_shortcut \
-    --name cmd \
-    --path ~/.commandcode \
     --code-profile web
 
 _define_config_shortcut \
