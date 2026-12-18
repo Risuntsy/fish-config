@@ -276,20 +276,42 @@ function wineserver_kill --description "Kill the wineserver for the current PROT
     env WINEPREFIX="$WINEPREFIX" $wineserver -k
 end
 
-function _game_normalize_kill_flag --description "Rewrite standalone -k before -- to --kill without splitting single-dash game flags"
+function _game_normalize_flags --description "Normalize -k, --install <exe>, and --setup <dir> before -- without splitting single-dash game flags"
     set -l seen_sep 0
-    for arg in $argv
+    set -l i 1
+    set -l n (count $argv)
+    while test $i -le $n
+        set -l arg $argv[$i]
         if test $seen_sep -eq 0
             if test "$arg" = --
                 set seen_sep 1
                 printf '%s\0' --
+                set i (math $i + 1)
                 continue
             else if test "$arg" = -k
                 printf '%s\0' --kill
+                set i (math $i + 1)
                 continue
+            else if test "$arg" = --install; and test $i -lt $n
+                set -l next $argv[(math $i + 1)]
+                if test -n "$next"; and test "$next" != --; and not string match -q -- '-*' "$next"
+                    if string match -qir '\.exe$' -- "$next"; or test -f "$next"
+                        printf '%s\0' "--install=$next"
+                        set i (math $i + 2)
+                        continue
+                    end
+                end
+            else if test "$arg" = --setup; and test $i -lt $n
+                set -l next $argv[(math $i + 1)]
+                if test -n "$next"; and test "$next" != --; and not string match -q -- '-*' "$next"
+                    printf '%s\0' "--setup=$next"
+                    set i (math $i + 2)
+                    continue
+                end
             end
         end
         printf '%s\0' "$arg"
+        set i (math $i + 1)
     end
 end
 
@@ -481,6 +503,152 @@ function _game_kill --description "Kill the wineserver (and any lingering detach
     return $kill_status
 end
 
+function _game_win_path_to_unix --description "Resolve a Windows path from Wine registry into a host path inside WINEPREFIX"
+    set -l prefix $argv[1]
+    set -l win_path $argv[2]
+    set -l norm (string replace -a '\\\\' '/' -- "$win_path")
+    set norm (string replace -a '\\' '/' -- "$norm")
+    set norm (string trim -r -c '/' -- "$norm")
+    if set -l parts (string match -r '^([A-Za-z]):/(.*)$' -- "$norm")
+        set -l drive (string lower -- "$parts[2]")
+        path resolve -- "$prefix/dosdevices/$drive:/$parts[3]"
+        return 0
+    end
+    return 1
+end
+
+function _game_link_dir --description "Symlink a shared game directory into a Wine prefix, healing missing/broken links and empty placeholders"
+    argparse 'name=' 'src=' 'dest=' -- $argv
+    or return 1
+
+    set -l name $_flag_name
+    set -l src $_flag_src
+    set -l dest $_flag_dest
+
+    set -l src_real (path resolve -- "$src")
+    set -l parent (path dirname -- "$dest")
+    mkdir -p "$parent"
+    or return 1
+
+    if test -L "$dest"
+        if test (path resolve -- "$dest") = "$src_real"
+            return 0
+        end
+    else if test -e "$dest"
+        # Replace an empty placeholder directory created by a launcher,
+        # but never clobber a non-empty real directory.
+        if test -d "$dest"; and test -z (find "$dest" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)
+            rmdir "$dest"
+            or return 1
+        else
+            echo "$name: skipping non-symlink game path: $dest" >&2
+            return 0
+        end
+    end
+
+    ln -sfrT -- "$src" "$dest"
+    or begin
+        echo "$name: failed to link $dest -> $src" >&2
+        return 1
+    end
+    echo "$name: linked $dest -> $src" >&2
+end
+
+function _game_download_installer --description "Download an official game archive or installer with flock and optional version cache"
+    argparse 'name=' 'url=' 'dest=' 'label=' 'version=' -- $argv
+    or return 1
+
+    set -l name $_flag_name
+    set -l url $_flag_url
+    set -l dest $_flag_dest
+    set -l label "official installer"
+    test -n "$_flag_label"; and set label $_flag_label
+    set -l cache_version $_flag_version
+
+    if test -n "$cache_version"; and test -s "$dest"; and test -f "$dest.version"
+        if test (string trim -- (cat "$dest.version")) = "$cache_version"
+            echo "$name: using cached $label ($cache_version): $dest" >&2
+            return 0
+        end
+    end
+
+    set -l cache_dir (path dirname -- "$dest")
+    mkdir -p "$cache_dir"
+    or return 1
+
+    set -l tmp "$dest.part"
+    set -l lock "$dest.lock"
+
+    set -l dl_cmd
+    if command -q aria2c
+        set dl_cmd aria2c --allow-overwrite=true --auto-file-renaming=false \
+            --continue=false --console-log-level=warn --summary-interval=0 \
+            --download-result=hide -x 8 -s 8 -k 1M \
+            -d "$cache_dir" -o (path basename -- "$tmp") "$url"
+    else
+        set dl_cmd curl -fL --progress-bar -o "$tmp" "$url"
+    end
+
+    echo "$name: downloading $label to: $dest" >&2
+    # Run directly in the foreground (not inside command substitution) so Ctrl-C
+    # reaches the downloader immediately; flock prevents concurrent downloads.
+    flock -n -E 75 "$lock" $dl_cmd
+    set -l dl_status $status
+    if test $dl_status -eq 75
+        echo "$name: another download is already in progress" >&2
+        return 75
+    end
+    if test $dl_status -ne 0
+        rm -f "$tmp" "$tmp.aria2"
+        echo "$name: failed to download $label" >&2
+        return $dl_status
+    end
+
+    mv -f "$tmp" "$dest"
+    or return 1
+    test -n "$cache_version"; and printf '%s\n' "$cache_version" >"$dest.version"
+    return 0
+end
+
+function _game_download_redirect --description "Resolve a redirect download URL for versioned caching, then download with _game_download_installer"
+    argparse 'name=' 'url=' 'dest=' 'label=' -- $argv
+    or return 1
+
+    set -l name $_flag_name
+    set -l endpoint $_flag_url
+    set -l dest $_flag_dest
+    set -l label_args
+    test -n "$_flag_label"; and set label_args --label "$_flag_label"
+
+    set -l dl_url "$endpoint"
+    set -l version_args
+    set -l headers (curl -sS -D - -o /dev/null --max-time 8 "$endpoint" 2>/dev/null)
+    if test $status -eq 0
+        for line in $headers
+            set -l clean_line (string trim -- "$line")
+            if set -l m (string match -ri '^location:\s*(\S+)$' -- "$clean_line")
+                if string match -qr '^https?://' -- "$m[2]"
+                    set dl_url "$m[2]"
+                    set -l base_url (string replace -r '\?.*$' '' -- "$dl_url")
+                    set -l ver (path basename -- "$base_url")
+                    if test -n "$ver"
+                        set version_args --version "$ver"
+                    end
+                    break
+                end
+            end
+        end
+    end
+
+    _game_download_installer --name "$name" --url "$dl_url" --dest "$dest" $label_args $version_args
+    set -l dl_status $status
+    if test $dl_status -ne 0; and test $dl_status -ne 75; and test "$dl_url" != "$endpoint"
+        _game_download_installer --name "$name" --url "$endpoint" --dest "$dest" $label_args $version_args
+        return $status
+    end
+    return $dl_status
+end
+
 # --- Wuthering Waves ---------------------------------------------------------
 
 function _wuwa_symlink_saved --description "Symlink WuWa Config, DeviceSaved, and LocalStorage"
@@ -623,12 +791,7 @@ function _wuwa_launcher_dir --description "Resolve the Wuthering Waves / KuroGam
             }
         ' "$prefix/system.reg")
         for win_path in $reg_paths
-            set -l norm (string replace -a '\\\\' '/' -- "$win_path")
-            set norm (string replace -a '\\' '/' -- "$norm")
-            set norm (string trim -r -c '/' -- "$norm")
-            if set -l parts (string match -r '^([A-Za-z]):/(.*)$' -- "$norm")
-                set -l drive (string lower -- "$parts[2]")
-                set -l resolved (path resolve -- "$prefix/dosdevices/$drive:/$parts[3]")
+            if set -l resolved (_game_win_path_to_unix "$prefix" "$win_path")
                 if test -f "$resolved/launcher.exe"
                     echo "$resolved"
                     return 0
@@ -694,7 +857,6 @@ function _wuwa_link_game --description "Symlink the shared Wuthering Waves insta
         return 1
     end
 
-    set -l src_real (path resolve -- "$game_src")
     set -l targets "$launcher_dir/Wuthering Waves Game"
     set -l legacy_target "$prefix/drive_c/Program Files/Wuthering Waves/Wuthering Waves Game"
     if test (path normalize -- "$legacy_target") != (path normalize -- "$targets[1]")
@@ -702,32 +864,8 @@ function _wuwa_link_game --description "Symlink the shared Wuthering Waves insta
     end
 
     for dest in $targets
-        set -l parent (path dirname -- "$dest")
-        mkdir -p "$parent"
+        _game_link_dir --name "$name" --src "$game_src" --dest "$dest"
         or return 1
-
-        if test -L "$dest"
-            if test (path resolve -- "$dest") = "$src_real"
-                continue
-            end
-        else if test -e "$dest"
-            # Replace an empty placeholder directory created by the launcher,
-            # but never clobber a non-empty real directory.
-            if test -d "$dest"; and test -z (find "$dest" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)
-                rmdir "$dest"
-                or return 1
-            else
-                echo "$name: skipping non-symlink game path: $dest" >&2
-                continue
-            end
-        end
-
-        ln -sfrT -- "$game_src" "$dest"
-        or begin
-            echo "$name: failed to link $dest -> $game_src" >&2
-            return 1
-        end
-        echo "$name: linked $dest -> $game_src" >&2
     end
 
     # Keep KRWebClient's bitmap fallback enabled so in-game webviews render
@@ -1006,18 +1144,13 @@ for key in ("primary", "secondary", "third"):
     end
     test -n "$installer_version"; and echo "$name: latest official installer version: $installer_version" >&2
 
-    if test -n "$installer_version"; and test -s "$dest"; and test -f "$dest.version"
-        if test (string trim -- (cat "$dest.version")) = "$installer_version"
-            echo "$name: using cached official installer ($installer_version): $dest" >&2
-            return 0
-        end
-    end
+    set -l version_args
+    test -n "$installer_version"; and set version_args --version "$installer_version"
 
     for url in $urls
-        _game_download_installer --name "$name" --url "$url" --dest "$dest"
+        _game_download_installer --name "$name" --url "$url" --dest "$dest" $version_args
         set -l dl_status $status
         if test $dl_status -eq 0
-            test -n "$installer_version"; and printf '%s\n' "$installer_version" >"$dest.version"
             return 0
         end
         if test $dl_status -eq 75
@@ -1042,7 +1175,7 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
 
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    set -l norm_args (_game_normalize_flags $argv | string split0)
     argparse --ignore-unknown --exclusive install,patch,restore,kill \
         'install=?' 'patch' 'restore' 'kill' 'launcher-dir=' 'proton=' 'session-id=' -- $norm_args
     or return 1
@@ -1086,10 +1219,6 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
         test -n "$cache_home"; or set cache_home $HOME/.cache
 
         set -l installer $_flag_install
-        if test -z "$installer"; and test (count $argv) -ge 1; and string match -qir '\.exe$' -- $argv[1]
-            set installer $argv[1]
-            set -e argv[1]
-        end
 
         if test -z "$installer"
             # Keep the installer under $HOME: pressure-vessel isolates /tmp, so
@@ -1226,63 +1355,86 @@ function wuwa_launcher_daily --description "Install, patch, restore, launch in l
     _wuwa_launcher_run wuwa_launcher_daily "$HOME/Games/wuwa_launcher_daily" "$HOME/Games/.config/wuwa_daily" $argv
 end
 
-function _game_download_installer --description "Download an official game archive or installer with flock"
-    argparse 'name=' 'url=' 'dest=' 'label=' -- $argv
-    or return 1
-
-    set -l name $_flag_name
-    set -l url $_flag_url
-    set -l dest $_flag_dest
-    set -l label "official installer"
-    test -n "$_flag_label"; and set label $_flag_label
-    set -l cache_dir (path dirname -- "$dest")
-    mkdir -p "$cache_dir"
-    or return 1
-
-    set -l tmp "$dest.part"
-    set -l lock "$dest.lock"
-
-    set -l dl_cmd
-    if command -q aria2c
-        set dl_cmd aria2c --allow-overwrite=true --auto-file-renaming=false \
-            --continue=false --console-log-level=warn --summary-interval=0 \
-            --download-result=hide -x 8 -s 8 -k 1M \
-            -d "$cache_dir" -o (path basename -- "$tmp") "$url"
-    else
-        set dl_cmd curl -fL --progress-bar -o "$tmp" "$url"
-    end
-
-    echo "$name: downloading $label to: $dest" >&2
-    # Run directly in the foreground (not inside command substitution) so Ctrl-C
-    # reaches the downloader immediately; flock prevents concurrent downloads.
-    flock -n -E 75 "$lock" $dl_cmd
-    set -l dl_status $status
-    if test $dl_status -eq 75
-        echo "$name: another download is already in progress" >&2
-        return 75
-    end
-    if test $dl_status -ne 0
-        rm -f "$tmp" "$tmp.aria2"
-        echo "$name: failed to download $label" >&2
-        return $dl_status
-    end
-
-    mv -f "$tmp" "$dest"
-    or return 1
-end
-
 # --- Hypergryph Launcher ----------------------------------------------------
 
 function _hypergryph_launcher_download --description "Download the latest official Hypergryph Launcher installer"
-    _game_download_installer \
-        --name hypergryph_launcher \
+    set -l dest $argv[1]
+    set -l name hypergryph_launcher
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    _game_download_redirect \
+        --name "$name" \
         --url "https://launcher.hypergryph.com/launcher/get_latest_launcher?appcode=abYeZZ16BPluCFyT&channel=1&sub_channel=1" \
-        --dest "$argv[1]"
+        --dest "$dest"
 end
 
-# With no action flag this launches the launcher. --install and --kill each do
-# only their own job and are exclusive. --install downloads the latest official
-# installer when no .exe path is given, then runs it in the prefix.
+function _hypergryph_launcher_dir --description "Resolve the Hypergryph Launcher directory in a WINEPREFIX"
+    set -l prefix $argv[1]
+    if test -f "$prefix/system.reg"
+        set -l reg_paths (awk '
+            /^\[/ {
+                if (in_sec && is_hg && loc != "") print loc
+                in_sec = (tolower($0) ~ /microsoft\\\\windows\\\\currentversion\\\\uninstall\\\\/)
+                is_hg = 0
+                loc = ""
+                next
+            }
+            in_sec {
+                if (tolower($0) ~ /hypergryph/) is_hg = 1
+                if (/^"(InstallLocation|InstallPath)"=".*"$/) {
+                    v = $0
+                    sub(/^"[^"]+"="/, "", v)
+                    sub(/"$/, "", v)
+                    if (v != "") loc = v
+                }
+            }
+            END {
+                if (in_sec && is_hg && loc != "") print loc
+            }
+        ' "$prefix/system.reg")
+        for win_path in $reg_paths
+            if set -l resolved (_game_win_path_to_unix "$prefix" "$win_path")
+                if test -f "$resolved/Launcher.exe"
+                    echo "$resolved"
+                    return 0
+                end
+            end
+        end
+    end
+
+    for candidate in \
+        "$prefix/drive_c/Program Files/Hypergryph Launcher" \
+        "$prefix/drive_c/Hypergryph Launcher"
+        if test -f "$candidate/Launcher.exe"
+            echo "$candidate"
+            return 0
+        end
+    end
+
+    echo "$prefix/drive_c/Program Files/Hypergryph Launcher"
+end
+
+function _hypergryph_link_games --description "Symlink shared Arknights and Endfield installs into a Hypergryph launcher prefix"
+    argparse 'name=' 'launcher-dir=' -- $argv
+    or return 1
+
+    set -l name hypergryph_launcher
+    test -n "$_flag_name"; and set name $_flag_name
+    set -l games_dir "$_flag_launcher_dir/games"
+
+    for game_dir in "Arknights" "Arknights Endfield"
+        set -l src "$HOME/Games/.bin/$game_dir"
+        if test -d "$src"
+            _game_link_dir --name "$name" --src "$src" --dest "$games_dir/$game_dir"
+            or return 1
+        end
+    end
+end
+
+# With no action flag this launches the launcher, self-healing game links first.
+# --install and --kill each do only their own job and are exclusive. --install
+# downloads the latest official installer when no .exe path is given, runs it in
+# the prefix, verifies Launcher.exe was installed, and auto-links shared games.
 function _hypergryph_launcher_run --description "Install, launch, or kill a Hypergryph launcher prefix"
     set -l name $argv[1]
     set -l prefix $argv[2]
@@ -1290,8 +1442,8 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
 
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
-    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' -- $norm_args
+    set -l norm_args (_game_normalize_flags $argv | string split0)
+    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' 'session-id=' -- $norm_args
     or return 1
 
     set -l proton ge
@@ -1302,17 +1454,16 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
         return
     end
 
-    set -l launcher_dir "$prefix/drive_c/Program Files/Hypergryph Launcher"
+    _game_resolve_proton "$proton" >/dev/null
+    or return 1
+
+    set -l launcher_dir (_hypergryph_launcher_dir "$prefix")
     set -l exe "$launcher_dir/Launcher.exe"
     set -l cwd_args --cwd "$launcher_dir"
     set -l install_run_args
 
     if set -q _flag_install
         set -l installer $_flag_install
-        if test -z "$installer"; and test (count $argv) -ge 1; and string match -qir '\.exe$' -- $argv[1]
-            set installer $argv[1]
-            set -e argv[1]
-        end
 
         if test -z "$installer"
             set -l cache_home $XDG_CACHE_HOME
@@ -1320,12 +1471,12 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
             # Keep the installer under $HOME: pressure-vessel isolates /tmp, so
             # umu-run cannot see files downloaded there.
             set installer "$cache_home/games/HypergryphLauncher.exe"
-            _hypergryph_launcher_download "$installer"
+            _hypergryph_launcher_download "$installer" "$name"
             or return $status
             # Pass the downloaded path to the detached rerun so it does not download again.
             set -l rerun_args
             for arg in $launch_args
-                if test "$arg" = --install
+                if test "$arg" = --install; or test "$arg" = --install=
                     set -a rerun_args "--install=$installer"
                 else
                     set -a rerun_args $arg
@@ -1335,20 +1486,65 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
         end
 
         set exe (path resolve -- "$installer")
+        if not test -f "$exe"
+            echo "$name: installer not found at: $exe" >&2
+            return 1
+        end
         set cwd_args
         # Installers need no GameMode, run better on X11, and can use host 64-bit libraries.
         set install_run_args --disable-gamemode --disable-wayland --env PROTON_USE_WOW64=1
+    else
+        if not test -f "$exe"
+            echo "$name: launcher not found at: $exe (run '$name --install' first)" >&2
+            return 1
+        end
     end
 
     if not contains -- --wait $launch_args
         _game_detach $name $launch_args
-        return
+        set -l detach_status $status
+        if test $detach_status -eq 0; and set -q _flag_install
+            echo "$name: close the installer window once installation completes; post-install verification and game links run automatically"
+        end
+        return $detach_status
     end
+
+    set -l session_args
+    set -q _flag_session_id; and set session_args --session-id "$_flag_session_id"
 
     set -l run_args --gameid umu-endfield
     if test "$name" = hypergryph_launcher_daily
         set -a run_args --labwc --disable-wayland
     end
+
+    if set -q _flag_install
+        _game_run \
+            --name "$name" \
+            --exe "$exe" \
+            --prefix "$prefix" \
+            --proton "$proton" \
+            $cwd_args \
+            $run_args \
+            $session_args \
+            $install_run_args \
+            $argv
+        set -l install_status $status
+        if test $install_status -ne 0
+            return $install_status
+        end
+
+        set -l installed_dir (_hypergryph_launcher_dir "$prefix")
+        if not test -f "$installed_dir/Launcher.exe"
+            echo "$name: installer exited without installing Launcher.exe at: $installed_dir" >&2
+            return 1
+        end
+
+        _hypergryph_link_games --name "$name" --launcher-dir "$installed_dir"
+        return
+    end
+
+    _hypergryph_link_games --name "$name" --launcher-dir "$launcher_dir"
+    or return 1
 
     _game_run \
         --name "$name" \
@@ -1357,7 +1553,7 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
         --proton "$proton" \
         $cwd_args \
         $run_args \
-        $install_run_args \
+        $session_args \
         $argv
 end
 
@@ -1371,12 +1567,114 @@ end
 
 # --- Reverse: 1999 ----------------------------------------------------------
 
+function _re1999_download --description "Download the latest official Reverse: 1999 Global PC launcher installer"
+    set -l dest $argv[1]
+    set -l name re1999
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    set -l api_url "https://re1999.bluepoch.com/activity/official/websites/game/query"
+    set -l json (curl -fsSL --max-time 10 -X POST "$api_url" \
+        -H 'Content-Type: application/json' \
+        -d '{"current":1,"pageSize":10,"gameId":60001}')
+    or begin
+        echo "$name: failed to query official installer metadata from: $api_url" >&2
+        return 1
+    end
+
+    set -l url ""
+    if command -q jq
+        set url (printf '%s' "$json" | jq -r '.data.pageData[0].doubleEndUrl // empty')
+    else
+        set url (printf '%s' "$json" | uv run --no-project python -c '
+import json, sys
+data = json.load(sys.stdin)
+pages = (data.get("data") or {}).get("pageData") or []
+print(pages[0].get("doubleEndUrl") or "" if pages else "")
+')
+        or return 1
+    end
+
+    if not string match -qr '^https?://' -- "$url"
+        echo "$name: no official installer URL found in: $api_url" >&2
+        return 1
+    end
+
+    set -l base_url (string replace -r '\?.*$' '' -- "$url")
+    set -l installer_version (path basename -- "$base_url")
+    set -l version_args
+    test -n "$installer_version"; and set version_args --version "$installer_version"
+
+    _game_download_installer --name "$name" --url "$url" --dest "$dest" $version_args
+end
+
+function _re1999_launcher_dir --description "Resolve the Reverse: 1999 Global launcher directory in a WINEPREFIX"
+    set -l prefix $argv[1]
+    if test -f "$prefix/user.reg"
+        for win_path in (string match -rgi '^"(?:laucher|launcher)_exe_install_dir"="([^"]+)"$' <"$prefix/user.reg")
+            if set -l resolved (_game_win_path_to_unix "$prefix" "$win_path")
+                for sub in "$resolved" "$resolved/reverse1999_global"
+                    if test -f "$sub/reverse1999-launcher.exe"
+                        echo "$sub"
+                        return 0
+                    end
+                end
+            end
+        end
+    end
+
+    if test -f "$prefix/system.reg"
+        set -l reg_paths (awk '
+            /^\[/ {
+                if (in_sec && is_re && loc != "") print loc
+                in_sec = (tolower($0) ~ /microsoft\\\\windows\\\\currentversion\\\\uninstall\\\\/)
+                is_re = (tolower($0) ~ /reverse1999/)
+                loc = ""
+                next
+            }
+            in_sec {
+                if (tolower($0) ~ /reverse1999|reverse: 1999/) is_re = 1
+                if (/^"(InstallLocation|InstallPath)"=".*"$/) {
+                    v = $0
+                    sub(/^"[^"]+"="/, "", v)
+                    sub(/"$/, "", v)
+                    if (v != "") loc = v
+                }
+            }
+            END {
+                if (in_sec && is_re && loc != "") print loc
+            }
+        ' "$prefix/system.reg")
+        for win_path in $reg_paths
+            if set -l resolved (_game_win_path_to_unix "$prefix" "$win_path")
+                for sub in "$resolved" "$resolved/reverse1999_global"
+                    if test -f "$sub/reverse1999-launcher.exe"
+                        echo "$sub"
+                        return 0
+                    end
+                end
+            end
+        end
+    end
+
+    for candidate in \
+        "$prefix/drive_c/Reverse1999/reverse1999_global" \
+        "$prefix/drive_c/Reverse1999" \
+        "$prefix/drive_c/Program Files/Reverse1999/reverse1999_global"
+        if test -f "$candidate/reverse1999-launcher.exe"
+            echo "$candidate"
+            return 0
+        end
+    end
+
+    echo "$prefix/drive_c/Reverse1999/reverse1999_global"
+end
+
 # NSIS requires its /D destination override to be the final argument.
 function re1999 --description "Install, launch, or kill Reverse: 1999 via umu-run"
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
-    argparse --ignore-unknown --exclusive install,kill 'install=' 'kill' 'proton=' -- $norm_args
+    set -l norm_args (_game_normalize_flags $argv | string split0)
+    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' -- $norm_args
     or return 1
 
     set -l prefix "$HOME/Games/re1999"
@@ -1388,21 +1686,80 @@ function re1999 --description "Install, launch, or kill Reverse: 1999 via umu-ru
         return
     end
 
-    set -l launcher_dir "$prefix/drive_c/Reverse1999/reverse1999_global"
+    _game_resolve_proton "$proton" >/dev/null
+    or return 1
+
+    set -l launcher_dir (_re1999_launcher_dir "$prefix")
     set -l exe "$launcher_dir/reverse1999-launcher.exe"
     set -l cwd_args --cwd "$launcher_dir"
     set -l install_args
     set -l install_run_args
     if set -q _flag_install
-        set exe (path resolve -- "$_flag_install")
+        set -l installer $_flag_install
+
+        if test -z "$installer"
+            set -l cache_home $XDG_CACHE_HOME
+            test -n "$cache_home"; or set cache_home $HOME/.cache
+            set installer "$cache_home/games/Reverse1999Launcher.exe"
+            _re1999_download "$installer" re1999
+            or return $status
+            set -l rerun_args
+            for arg in $launch_args
+                if test "$arg" = --install; or test "$arg" = --install=
+                    set -a rerun_args "--install=$installer"
+                else
+                    set -a rerun_args $arg
+                end
+            end
+            set launch_args $rerun_args
+        end
+
+        set exe (path resolve -- "$installer")
+        if not test -f "$exe"
+            echo "re1999: installer not found at: $exe" >&2
+            return 1
+        end
         set cwd_args
         set install_run_args --disable-gamemode --env PROTON_USE_WOW64=1
         set install_args '/D=C:\Reverse1999'
+    else
+        if not test -f "$exe"
+            echo "re1999: launcher not found at: $exe (run 're1999 --install' first)" >&2
+            return 1
+        end
     end
 
     if not contains -- --wait $launch_args
         _game_detach re1999 $launch_args
-        return
+        set -l detach_status $status
+        if test $detach_status -eq 0; and set -q _flag_install
+            echo "re1999: close the installer window once installation completes; post-install verification runs automatically"
+        end
+        return $detach_status
+    end
+
+    if set -q _flag_install
+        _game_run \
+            --name re1999 \
+            --exe "$exe" \
+            --prefix "$prefix" \
+            --proton "$proton" \
+            --disable-wayland \
+            $cwd_args \
+            $install_run_args \
+            $argv \
+            $install_args
+        set -l install_status $status
+        if test $install_status -ne 0
+            return $install_status
+        end
+
+        set -l installed_dir (_re1999_launcher_dir "$prefix")
+        if not test -f "$installed_dir/reverse1999-launcher.exe"
+            echo "re1999: installer exited without installing reverse199-launcher.exe at: $installed_dir" >&2
+            return 1
+        end
+        return 0
     end
 
     _game_run \
@@ -1412,25 +1769,34 @@ function re1999 --description "Install, launch, or kill Reverse: 1999 via umu-ru
         --proton "$proton" \
         --disable-wayland \
         $cwd_args \
-        $install_run_args \
-        $argv \
-        $install_args
+        $argv
 end
 
 # --- Naraka: Bladepoint ------------------------------------------------------
 
 function naraka --description "Launch or stop Naraka: Bladepoint via umu-run"
     set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    set -l norm_args (_game_normalize_flags $argv | string split0)
     argparse --ignore-unknown 'kill' 'proton=' -- $norm_args
     or return 1
 
+    set -l proton $DEFAULT_GAME_PROTON
+    test -n "$_flag_proton"; and set proton $_flag_proton
     set -l proton_args
     test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
 
     if set -q _flag_kill
         _game_kill --name naraka --prefix "$HOME/Games/naraka" $proton_args
         return
+    end
+
+    _game_resolve_proton "$proton" >/dev/null
+    or return 1
+
+    set -l exe "$HOME/Games/.bin/Naraka/LauncherGame.exe"
+    if not test -f "$exe"
+        echo "naraka: game executable not found at: $exe" >&2
+        return 1
     end
 
     if not contains -- --wait $launch_args
@@ -1440,7 +1806,7 @@ function naraka --description "Launch or stop Naraka: Bladepoint via umu-run"
 
     _game_run \
         --name naraka \
-        --exe "$HOME/Games/.bin/Naraka/LauncherGame.exe" \
+        --exe "$exe" \
         --prefix "$HOME/Games/naraka" \
         --cwd "$HOME/Games/.bin/Naraka" \
         $proton_args \
@@ -1455,16 +1821,27 @@ end
 
 function alice_in_cradle --description "Launch or stop Alice In Cradle via umu-run"
     set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    set -l norm_args (_game_normalize_flags $argv | string split0)
     argparse --ignore-unknown 'kill' 'proton=' -- $norm_args
     or return 1
 
+    set -l proton $DEFAULT_GAME_PROTON
+    test -n "$_flag_proton"; and set proton $_flag_proton
     set -l proton_args
     test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
 
     if set -q _flag_kill
         _game_kill --name alice_in_cradle --prefix "$HOME/Games/alice_in_cradle" $proton_args
         return
+    end
+
+    _game_resolve_proton "$proton" >/dev/null
+    or return 1
+
+    set -l exe "$HOME/Games/.bin/AliceInCradle/AliceInCradle.exe"
+    if not test -f "$exe"
+        echo "alice_in_cradle: game executable not found at: $exe" >&2
+        return 1
     end
 
     if not contains -- --wait $launch_args
@@ -1474,7 +1851,7 @@ function alice_in_cradle --description "Launch or stop Alice In Cradle via umu-r
 
     _game_run \
         --name alice_in_cradle \
-        --exe "$HOME/Games/.bin/AliceInCradle/AliceInCradle.exe" \
+        --exe "$exe" \
         --prefix "$HOME/Games/alice_in_cradle" \
         --cwd "$HOME/Games/.bin/AliceInCradle" \
         --disable-gamemode \
@@ -1496,10 +1873,63 @@ end
 
 # --- Symphonic Rain ----------------------------------------------------------
 
+function _symphonic_rain_ensure_setup --description "Ensure Symphonic Rain font and Borland locale registry setup are in place"
+    set -l prefix $argv[1]
+    set -l game_dir $argv[2]
+    set -l proton $argv[3]
+
+    for file in SR_qc.exe SR_qc.MOO sr_loc.dll Essai.ttf
+        if not test -f "$game_dir/$file"
+            echo "symphonic_rain: required game file not found: $game_dir/$file" >&2
+            return 1
+        end
+    end
+
+    set -l font_dest "$prefix/drive_c/windows/Fonts/Essai.ttf"
+    if not test -f "$font_dest"
+        mkdir -p "$prefix/drive_c/windows/Fonts"
+        or return 1
+        cp "$game_dir/Essai.ttf" "$font_dest"
+        or return 1
+    end
+
+    set -l game_dir_file "$prefix/game-dir"
+    set -l recorded_dir ""
+    test -f "$game_dir_file"; and set recorded_dir (string trim -- (cat "$game_dir_file"))
+
+    if test "$recorded_dir" != "$game_dir"
+        or not grep -qiF '[Software\\\\Borland\\\\Locales]' "$prefix/user.reg" 2>/dev/null
+        or not grep -qiF 'SR_qc.exe"="MOO"' "$prefix/user.reg" 2>/dev/null
+        # Derive the locale key from Wine's directory rather than assuming a
+        # drive letter. The translated executable loads its MOO through it.
+        mkdir -p "$prefix/drive_c"
+        or return 1
+        set -l setup_file "$prefix/drive_c/symphonic-rain-setup.cmd"
+        printf '%s\r\n' '@echo off' \
+            'reg add "HKEY_CURRENT_USER\Software\Borland\Locales" /v "%cd%\SR_qc.exe" /d MOO /f' > "$setup_file"
+        or return 1
+        env --chdir="$game_dir" WINEPREFIX="$prefix" PROTONPATH="$proton" PROTON_USE_WOW64=1 \
+            umu-run cmd.exe /c 'C:\symphonic-rain-setup.cmd'
+        set -l setup_status $status
+        rm -f "$setup_file"
+        test $setup_status -eq 0; or return $setup_status
+        if not grep -qiF '[Software\\\\Borland\\\\Locales]' "$prefix/user.reg" 2>/dev/null
+            or not grep -qiF 'SR_qc.exe"="MOO"' "$prefix/user.reg" 2>/dev/null
+            echo "symphonic_rain: Borland locale registry key was not written to $prefix/user.reg" >&2
+            return 1
+        end
+    end
+
+    if test "$recorded_dir" != "$game_dir"
+        printf '%s\n' "$game_dir" > "$game_dir_file"
+        or return 1
+    end
+end
+
 function symphonic_rain --description "Set up, launch, or stop Symphonic Rain"
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    set -l norm_args (_game_normalize_flags $argv | string split0)
     argparse --ignore-unknown --exclusive setup,kill 'setup=?' 'kill' 'proton=' -- $norm_args
     or return 1
 
@@ -1523,41 +1953,30 @@ function symphonic_rain --description "Set up, launch, or stop Symphonic Rain"
         set game_dir "$HOME/Games/.bin/Symphonic Rain"
         if test -n "$_flag_setup"
             set game_dir $_flag_setup
-        else if test (count $argv) -gt 0
-            set game_dir $argv[1]
         end
         set game_dir (path resolve -- "$game_dir")
-        for file in SR_qc.exe SR_qc.MOO sr_loc.dll Essai.ttf
-            if not test -f "$game_dir/$file"
-                echo "symphonic_rain: required game file not found: $game_dir/$file" >&2
-                return 1
-            end
-        end
-
-        mkdir -p "$prefix/drive_c/windows/Fonts"
-        or return 1
-        cp "$game_dir/Essai.ttf" "$prefix/drive_c/windows/Fonts/Essai.ttf"
-        or return 1
-
-        # Derive the locale key from Wine's directory rather than assuming a
-        # drive letter. The translated executable loads its MOO through it.
-        set -l setup_file "$prefix/drive_c/symphonic-rain-setup.cmd"
-        printf '%s\r\n' '@echo off' \
-            'reg add "HKEY_CURRENT_USER\Software\Borland\Locales" /v "%cd%\SR_qc.exe" /d MOO /f' > "$setup_file"
-        or return 1
-        env --chdir="$game_dir" WINEPREFIX="$prefix" PROTONPATH="$proton" PROTON_USE_WOW64=1 \
-            umu-run cmd.exe /c 'C:\symphonic-rain-setup.cmd'
-        set -l setup_status $status
-        rm -f "$setup_file"
-        test $setup_status -eq 0; or return $setup_status
-        printf '%s\n' "$game_dir" > "$game_dir_file"
+        _symphonic_rain_ensure_setup "$prefix" "$game_dir" "$proton"
         return $status
+    end
+
+    for file in SR_qc.exe SR_qc.MOO sr_loc.dll Essai.ttf
+        if not test -f "$game_dir/$file"
+            echo "symphonic_rain: required game file not found: $game_dir/$file" >&2
+            return 1
+        end
+    end
+    if not test -f "$game_dir_file"; and not test -f "$prefix/user.reg"
+        echo "symphonic_rain: prefix not set up at: $prefix (run 'symphonic_rain --setup' first)" >&2
+        return 1
     end
 
     if not contains -- --wait $launch_args
         _game_detach symphonic_rain $launch_args
         return
     end
+
+    _symphonic_rain_ensure_setup "$prefix" "$game_dir" "$proton"
+    or return 1
 
     _game_run \
         --name symphonic_rain \
@@ -1578,10 +1997,14 @@ end
 # --- Silver Palace -----------------------------------------------------------
 
 function _silver_palace_download --description "Download the latest official Silver Palace Global launcher installer"
-    _game_download_installer \
-        --name silver_palace \
+    set -l dest $argv[1]
+    set -l name silver_palace
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    _game_download_redirect \
+        --name "$name" \
         --url "https://hestore.elementagames.com/api/he/download?appId=sdk_launchen_prod&source=KHNpZ21vYnx8KQ&platform=global_prod" \
-        --dest "$argv[1]"
+        --dest "$dest"
 end
 
 function _silver_palace_launcher_dir --description "Resolve the Silver Palace launcher directory in a WINEPREFIX"
@@ -1600,12 +2023,7 @@ function _silver_palace_launcher_dir --description "Resolve the Silver Palace la
             }
         ' "$prefix/system.reg")
         for win_path in $reg_paths
-            set -l norm (string replace -a '\\\\' '/' -- "$win_path")
-            set norm (string replace -a '\\' '/' -- "$norm")
-            set norm (string trim -r -c '/' -- "$norm")
-            if set -l parts (string match -r '^([A-Za-z]):/(.*)$' -- "$norm")
-                set -l drive (string lower -- "$parts[2]")
-                set -l resolved (path resolve -- "$prefix/dosdevices/$drive:/$parts[3]")
+            if set -l resolved (_game_win_path_to_unix "$prefix" "$win_path")
                 if test -f "$resolved/Launcher.exe"
                     echo "$resolved"
                     return 0
@@ -1628,15 +2046,27 @@ function _silver_palace_launcher_dir --description "Resolve the Silver Palace la
     echo "$prefix/drive_c/Program Files/Silver Palace"
 end
 
-# With no action flag this launches the installed launcher. --install and --kill
-# each do only their own job and are exclusive. --install downloads the latest
-# official installer when no .exe path is given, then runs it in the prefix so
-# the user can click through installation manually.
+function _silver_palace_link_game --description "Symlink the shared Silver Palace install into a launcher prefix"
+    argparse 'launcher-dir=' -- $argv
+    or return 1
+
+    set -l src "$HOME/Games/.bin/Silver Palace"
+    if test -d "$src"
+        _game_link_dir --name silver_palace --src "$src" --dest "$_flag_launcher_dir/Silver Palace"
+        or return 1
+    end
+end
+
+# With no action flag this launches the installed launcher, self-healing game
+# links first. --install and --kill each do only their own job and are exclusive.
+# --install downloads the latest official installer when no .exe path is given,
+# runs it in the prefix, verifies Launcher.exe was installed, and auto-links the
+# shared game directory.
 function silver_palace --description "Install, launch, or kill Silver Palace via umu-run"
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
-    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' -- $norm_args
+    set -l norm_args (_game_normalize_flags $argv | string split0)
+    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' 'session-id=' -- $norm_args
     or return 1
 
     set -l prefix "$HOME/Games/silver_palace"
@@ -1648,16 +2078,16 @@ function silver_palace --description "Install, launch, or kill Silver Palace via
         return
     end
 
+    _game_resolve_proton "$proton" >/dev/null
+    or return 1
+
+    set -l launcher_dir (_silver_palace_launcher_dir "$prefix")
     set -l exe
     set -l cwd_args
     set -l install_run_args
 
     if set -q _flag_install
         set -l installer $_flag_install
-        if test -z "$installer"; and test (count $argv) -ge 1; and string match -qir '\.exe$' -- $argv[1]
-            set installer $argv[1]
-            set -e argv[1]
-        end
 
         if test -z "$installer"
             set -l cache_home $XDG_CACHE_HOME
@@ -1665,7 +2095,7 @@ function silver_palace --description "Install, launch, or kill Silver Palace via
             # Keep the installer under $HOME: pressure-vessel isolates /tmp, so
             # umu-run cannot see files downloaded there.
             set installer "$cache_home/games/SilverPalaceLauncher.exe"
-            _silver_palace_download "$installer"
+            _silver_palace_download "$installer" silver_palace
             or return $status
             # Pass the downloaded path to the detached rerun so it does not download again.
             set -l rerun_args
@@ -1687,7 +2117,6 @@ function silver_palace --description "Install, launch, or kill Silver Palace via
         # Installers need no GameMode, run better on X11, and can use host 64-bit libraries.
         set install_run_args --disable-gamemode --disable-wayland --env PROTON_USE_WOW64=1
     else
-        set -l launcher_dir (_silver_palace_launcher_dir "$prefix")
         set exe "$launcher_dir/Launcher.exe"
         if not test -f "$exe"
             echo "silver_palace: launcher not found at: $exe (run 'silver_palace --install' first)" >&2
@@ -1698,8 +2127,43 @@ function silver_palace --description "Install, launch, or kill Silver Palace via
 
     if not contains -- --wait $launch_args
         _game_detach silver_palace $launch_args
+        set -l detach_status $status
+        if test $detach_status -eq 0; and set -q _flag_install
+            echo "silver_palace: close the installer window once installation completes; post-install verification and game link run automatically"
+        end
+        return $detach_status
+    end
+
+    set -l session_args
+    set -q _flag_session_id; and set session_args --session-id "$_flag_session_id"
+
+    if set -q _flag_install
+        _game_run \
+            --name silver_palace \
+            --exe "$exe" \
+            --prefix "$prefix" \
+            --proton "$proton" \
+            $cwd_args \
+            $session_args \
+            $install_run_args \
+            $argv
+        set -l install_status $status
+        if test $install_status -ne 0
+            return $install_status
+        end
+
+        set -l installed_dir (_silver_palace_launcher_dir "$prefix")
+        if not test -f "$installed_dir/Launcher.exe"
+            echo "silver_palace: installer exited without installing Launcher.exe at: $installed_dir" >&2
+            return 1
+        end
+
+        _silver_palace_link_game --launcher-dir "$installed_dir"
         return
     end
+
+    _silver_palace_link_game --launcher-dir "$launcher_dir"
+    or return 1
 
     _game_run \
         --name silver_palace \
@@ -1707,6 +2171,6 @@ function silver_palace --description "Install, launch, or kill Silver Palace via
         --prefix "$prefix" \
         --proton "$proton" \
         $cwd_args \
-        $install_run_args \
+        $session_args \
         $argv
 end

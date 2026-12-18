@@ -43,8 +43,9 @@ for launcher in hypergryph_launcher hypergryph_launcher_daily
 end
 
 set -l re1999_action '__fish_seen_argument -l install -s k -l kill'
-complete -c re1999 -l install -d "Run a Reverse: 1999 installer .exe in the game prefix" \
-    -r -F -a '(__fish_complete_suffix .exe)'
+# No condition on --install: it would also hide the .exe paths after the flag.
+complete -c re1999 -l install -d "Download and run the Reverse: 1999 installer (or a local .exe)" \
+    -F -a '(__fish_complete_suffix .exe)'
 complete -c re1999 -n "not $re1999_action" -s k -l kill -d "Kill the game's wineserver"
 
 set -l silver_palace_action '__fish_seen_argument -l install -s k -l kill'
@@ -84,5 +85,9 @@ for launcher in wuwa_launcher wuwa_launcher_daily
     complete -c $launcher -n '__fish_not_contain_opt -s k patch restore kill' -l disable-wayvnc -d "Disable wayVNC$headless_only"
     complete -c $launcher -l wait -d "Run in the foreground instead of detaching"
 end
-complete -c symphonic_rain -s k -l kill -d "Kill the game's wineserver"
+set -l symphonic_rain_action '__fish_seen_argument -l setup -s k -l kill'
+complete -c symphonic_rain -l setup -d "Initialize the Symphonic Rain Wine prefix (optional game directory)" \
+    -a '(__fish_complete_directories)'
+complete -c symphonic_rain -n "not $symphonic_rain_action" -s k -l kill -d "Kill the game's wineserver"
+complete -c symphonic_rain -l proton -r -a 'dw ge' -d "Proton family (system first) or build directory"
 complete -c symphonic_rain -l wait -d "Run in the foreground instead of detaching"
