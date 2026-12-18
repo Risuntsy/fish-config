@@ -404,7 +404,7 @@ function _game_kill_trees --description "Terminate detached launcher process tre
     return 0
 end
 
-function _game_kill --description "Kill the wineserver (and any lingering detached processes) for a game prefix"
+function _game_kill --description "Kill the wineserver (and any lingering detached processes) for a game prefix and clean up unlocked lock files"
     argparse 'prefix=' 'proton=' 'name=' -- $argv
     or return 1
 
@@ -421,7 +421,7 @@ function _game_kill --description "Kill the wineserver (and any lingering detach
     # If the prefix was started with another Proton build, or the prefix / lock
     # file was removed while running, wineserver -k cannot reach it; fall back
     # to stopping any lock holders or detached `fish --command <name> --wait`
-    # process trees.
+    # process trees, and remove the lock file once no process holds it.
     if test -n "$_flag_name"
         set -l state_home $XDG_STATE_HOME
         test -n "$state_home"; or set state_home $HOME/.local/state
@@ -447,6 +447,12 @@ function _game_kill --description "Kill the wineserver (and any lingering detach
             for pid in (fuser "$lock" 2>/dev/null | string match -ra '[0-9]+')
                 contains -- "$pid" $roots; or set -a roots $pid
             end
+            if command -q lslocks
+                set -l lock_real (path resolve -- "$lock")
+                for pid in (lslocks --noheadings --raw --notruncate --output PID,PATH 2>/dev/null | awk -v p="$lock_real" '{pid=$1; sub(/^[^ ]+ /, ""); if ($0 == p) print pid}')
+                    contains -- "$pid" $roots; or set -a roots $pid
+                end
+            end
         end
         for pid in (pgrep -f -- "$wait_pattern" 2>/dev/null)
             contains -- "$pid" $roots; or set -a roots $pid
@@ -454,6 +460,21 @@ function _game_kill --description "Kill the wineserver (and any lingering detach
         if test (count $roots) -gt 0
             _game_kill_trees $roots
             and set kill_status 0
+            for tick in (seq 10)
+                if not test -f "$lock"; or flock -n "$lock" true 2>/dev/null
+                    break
+                end
+                sleep 0.1
+            end
+        end
+
+        # Release/remove any unlocked lock file (including when nothing was
+        # running before --kill). flock -n ensures an active lock held by a
+        # live process is never unlinked.
+        if test -f "$lock"
+            if flock -n "$lock" rm -f "$lock" 2>/dev/null
+                set kill_status 0
+            end
         end
     end
 
@@ -514,6 +535,31 @@ function _wuwa_restore_saved --description "Restore WuWa Config, DeviceSaved, an
 end
 
 # Redirect the shared save directories exclusively until the command exits.
+function _wuwa_cleanup_stale_saved --description "Restore WuWa Saved symlinks left behind by a dead launcher when the save lock is free"
+    argparse 'saved-dir=' 'config-base=' -- $argv
+    or return 1
+
+    set -l saved_dir $_flag_saved_dir
+    set -l config_base (path resolve -- "$_flag_config_base")
+    set -l lock_file (path dirname -- "$saved_dir")/.wuwa-saved.lock
+    test -f "$lock_file"; or return 0
+
+    begin
+        flock --nonblock 9; or return 0
+        set -l owned 0
+        for sub in Config DeviceSaved LocalStorage
+            set -l target "$saved_dir/$sub"
+            if test -L "$target"; and test (path resolve -- "$target") = "$config_base/$sub"
+                set owned 1
+                break
+            end
+        end
+        if test $owned -eq 1
+            _wuwa_restore_saved --saved-dir "$saved_dir"
+        end
+    end 9>"$lock_file"
+end
+
 function _wuwa_with_saved --description "Hold the shared WuWa save-directory lock while running a command"
     argparse 'saved-dir=' 'config-base=' -- $argv
     or return 1
@@ -1009,7 +1055,9 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
 
     if set -q _flag_kill
         _game_kill --name "$name" --prefix "$prefix" --proton "$proton"
-        return
+        set -l kill_status $status
+        _wuwa_cleanup_stale_saved --saved-dir "$HOME/Games/.bin/wuwa/Client/Saved" --config-base "$config_base"
+        return $kill_status
     end
 
     if set -q _flag_restore
@@ -1243,7 +1291,7 @@ function _hypergryph_launcher_run --description "Install, launch, or kill a Hype
     test -n "$_flag_proton"; and set proton $_flag_proton
 
     if set -q _flag_kill
-        _game_kill --prefix "$prefix" --proton "$proton" $argv
+        _game_kill --name "$name" --prefix "$prefix" --proton "$proton" $argv
         return
     end
 
@@ -1329,7 +1377,7 @@ function re1999 --description "Install, launch, or kill Reverse: 1999 via umu-ru
     test -n "$_flag_proton"; and set proton $_flag_proton
 
     if set -q _flag_kill
-        _game_kill --prefix "$prefix" --proton "$proton" $argv
+        _game_kill --name re1999 --prefix "$prefix" --proton "$proton" $argv
         return
     end
 
@@ -1374,7 +1422,7 @@ function naraka --description "Launch or stop Naraka: Bladepoint via umu-run"
     test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
 
     if set -q _flag_kill
-        _game_kill --prefix "$HOME/Games/naraka" $proton_args
+        _game_kill --name naraka --prefix "$HOME/Games/naraka" $proton_args
         return
     end
 
@@ -1393,7 +1441,7 @@ function naraka --description "Launch or stop Naraka: Bladepoint via umu-run"
 end
 
 function naraka_kill --description "Stop Naraka: Bladepoint by killing its wineserver"
-    _game_kill --prefix "$HOME/Games/naraka" $argv
+    _game_kill --name naraka --prefix "$HOME/Games/naraka" $argv
 end
 
 # --- Alice In Cradle ---------------------------------------------------------
@@ -1408,7 +1456,7 @@ function alice_in_cradle --description "Launch or stop Alice In Cradle via umu-r
     test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
 
     if set -q _flag_kill
-        _game_kill --prefix "$HOME/Games/alice_in_cradle" $proton_args
+        _game_kill --name alice_in_cradle --prefix "$HOME/Games/alice_in_cradle" $proton_args
         return
     end
 
@@ -1428,7 +1476,7 @@ function alice_in_cradle --description "Launch or stop Alice In Cradle via umu-r
 end
 
 function alice_in_cradle_kill --description "Stop Alice In Cradle by killing its wineserver"
-    _game_kill --prefix "$HOME/Games/alice_in_cradle" $argv
+    _game_kill --name alice_in_cradle --prefix "$HOME/Games/alice_in_cradle" $argv
 end
 
 function aic --description "Alias of alice_in_cradle"
@@ -1589,7 +1637,7 @@ function silver_palace --description "Install, launch, or kill Silver Palace via
     test -n "$_flag_proton"; and set proton $_flag_proton
 
     if set -q _flag_kill
-        _game_kill --prefix "$prefix" --proton "$proton" $argv
+        _game_kill --name silver_palace --prefix "$prefix" --proton "$proton" $argv
         return
     end
 
