@@ -42,20 +42,44 @@ function _game_detach --description "Rerun a game launcher with --wait, detached
     echo "$name: started in background, log: $log"
 end
 
-# Proton builds that ship an older default_pfx template (e.g. without SamSs) stamp
-# the newer wine.inf mtime into .update-timestamp when creating a prefix, so wineboot
-# skips wine.inf and never registers SamSs (lsass.exe, required by ACE). Reset
-# .update-timestamp to 0 on any prefix missing SamSs so wineboot runs wine.inf.
-function _game_refresh_stale_prefix --description "Refresh a prefix via wine.inf when SamSs is missing"
+# Proton builds that ship (or get updated in-place over) an older default_pfx
+# template stamp the newer wine.inf mtime into .update-timestamp when creating a
+# prefix, so wineboot skips wine.inf and leaves missing services (e.g. SamSs /
+# lsass.exe for ACE) and stale Wine PE DLLs (e.g. older ntdll.dll mismatched
+# against the newer unix ntdll.so, which causes immediate stack overflow /
+# 0xDEADC0DE crashes in WuWa's Client-Win64-ShippingBase.dll). Reset
+# .update-timestamp to 0 whenever SamSs is missing or prefix ntdll.dll differs
+# from the active Proton build so wineboot refreshes the prefix cleanly.
+function _game_refresh_stale_prefix --description "Refresh a prefix via wine.inf when SamSs is missing or Wine DLLs are stale"
     set -l proton $argv[1]
     set -l prefix $argv[2]
     set -l wine_inf "$proton/files/share/wine/wine.inf"
     test -f "$wine_inf"; or return 0
 
+    set -l reason ""
     if test -f "$prefix/system.reg"
         and grep -q '^\[SamSsService\]' "$wine_inf"
         and not grep -qF 'Services\\\\SamSs]' "$prefix/system.reg"
-        echo "game_proton: resetting .update-timestamp in $prefix to register SamSs" >&2
+        set reason "register SamSs"
+    else
+        set -l proton_ntdll64 "$proton/files/lib/wine/x86_64-windows/ntdll.dll"
+        set -l prefix_ntdll64 "$prefix/drive_c/windows/system32/ntdll.dll"
+        set -l proton_ntdll32 "$proton/files/lib/wine/i386-windows/ntdll.dll"
+        set -l prefix_ntdll32 "$prefix/drive_c/windows/syswow64/ntdll.dll"
+        if begin
+                test -f "$proton_ntdll64"; and test -f "$prefix_ntdll64"
+                and not cmp -s "$proton_ntdll64" "$prefix_ntdll64"
+            end
+            or begin
+                test -f "$proton_ntdll32"; and test -f "$prefix_ntdll32"
+                and not cmp -s "$proton_ntdll32" "$prefix_ntdll32"
+            end
+            set reason "refresh stale Wine DLLs"
+        end
+    end
+
+    if test -n "$reason"
+        echo "game_proton: resetting .update-timestamp in $prefix to $reason" >&2
         echo 0 >"$prefix/.update-timestamp"
     end
 end
@@ -449,7 +473,7 @@ function _game_kill --description "Kill the wineserver (and any lingering detach
         test -n "$state_home"; or set state_home $HOME/.local/state
         set -l lock "$state_home/games/$_flag_name.lock"
         set -l escaped_name (string escape --style=regex -- "$_flag_name")
-        set -l wait_pattern "^fish --command $escaped_name --wait(\$| )"
+        set -l wait_pattern "^fish (--command|-lc) $escaped_name (.* )?--wait(\$| )"
 
         if test $kill_status -eq 0
             for tick in (seq 20)
@@ -1074,6 +1098,7 @@ function _wuwa_launcher_fix --description "Apply game link, WebView2 runtime, WP
     if not grep -qF "[$key]" "$prefix/user.reg" 2>/dev/null
         set proton (_game_resolve_proton "$_flag_proton")
         or return 1
+        _game_refresh_stale_prefix "$proton" "$prefix"
         env WINEPREFIX=$prefix PROTONPATH=$proton \
             umu-run reg add 'HKCU\Software\Wine\AppDefaults\msedgewebview2.exe' \
             /v Version /d win7 /f
@@ -1088,6 +1113,7 @@ function _wuwa_launcher_fix --description "Apply game link, WebView2 runtime, WP
             set proton (_game_resolve_proton "$_flag_proton")
             or return 1
         end
+        _game_refresh_stale_prefix "$proton" "$prefix"
         env WINEPREFIX=$prefix PROTONPATH=$proton \
             umu-run reg add 'HKCU\Software\Microsoft\Avalon.Graphics' \
             /v DisableHWAcceleration /t REG_DWORD /d 1 /f
