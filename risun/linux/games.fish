@@ -493,10 +493,62 @@ function _wuwa_launcher_fix --description "Apply the WebView2, WPF, and launcher
     echo "$name: patched $dll"
 end
 
+function _wuwa_launcher_download --description "Download the latest official Wuthering Waves CN launcher installer"
+    set -l dest $argv[1]
+    set -l name wuwa_launcher
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    set -l meta_url "https://download.kurogames.com/mc_WnGtDn85y8lJB4mTmYHYuNjIl9n6YGVm/official/cn/zh-Hans/pc_app.json"
+    set -l json (curl -fsSL "$meta_url")
+    or begin
+        echo "$name: failed to query official installer metadata from: $meta_url" >&2
+        return 1
+    end
+
+    set -l installer_version
+    set -l urls
+    if command -q jq
+        set installer_version (printf '%s' "$json" | jq -r '.version // empty')
+        set urls (printf '%s' "$json" | jq -r '.primary, .secondary, .third | strings | select(startswith("http"))')
+    else
+        set -l parsed (printf '%s' "$json" | uv run --no-project python -c '
+import json, sys
+data = json.load(sys.stdin)
+print(data.get("version") or "")
+for key in ("primary", "secondary", "third"):
+    url = data.get(key)
+    if isinstance(url, str) and url.startswith(("https://", "http://")):
+        print(url)
+')
+        or return 1
+        set installer_version $parsed[1]
+        set urls $parsed[2..]
+    end
+
+    if test (count $urls) -eq 0
+        echo "$name: no official installer URL found in: $meta_url" >&2
+        return 1
+    end
+    test -n "$installer_version"; and echo "$name: latest official installer version: $installer_version" >&2
+
+    for url in $urls
+        _game_download_installer --name "$name" --url "$url" --dest "$dest"
+        set -l dl_status $status
+        if test $dl_status -eq 0
+            return 0
+        end
+        if test $dl_status -eq 75
+            return 1
+        end
+    end
+    return 1
+end
+
 # With no action flag this launches the launcher, applying the fix and swapping
 # the shared WuWa Saved directory first. --install, --patch, --restore and --kill
-# each do only their own job and are exclusive. --restore undoes the DLL patch;
-# the next launch reapplies it.
+# each do only their own job and are exclusive. --install downloads the latest
+# official installer when no .exe path is given, then runs it in the prefix.
+# --restore undoes the DLL patch; the next launch reapplies it.
 function _wuwa_launcher_run --description "Install, patch, restore, launch, or kill a Wuthering Waves launcher prefix"
     set -l name $argv[1]
     set -l prefix $argv[2]
@@ -507,7 +559,7 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
     set -l launch_args $argv
     set -l norm_args (_game_normalize_kill_flag $argv | string split0)
     argparse --ignore-unknown --exclusive install,patch,restore,kill \
-        'install=' 'patch' 'restore' 'kill' 'launcher-dir=' 'proton=' 'session-id=' -- $norm_args
+        'install=?' 'patch' 'restore' 'kill' 'launcher-dir=' 'proton=' 'session-id=' -- $norm_args
     or return 1
 
     set -l launcher_dir "$prefix/drive_c/Program Files/Wuthering Waves"
@@ -531,14 +583,43 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
         return
     end
 
+    _game_resolve_proton "$proton" >/dev/null
+    or return 1
+
     set -l exe "$launcher_dir/launcher.exe"
     set -l cwd_args --cwd "$launcher_dir"
     set -l install_run_args
     set -l saved_dir "$HOME/Games/.bin/wuwa/Client/Saved"
     set -l game_client_dir "$HOME/Games/.bin/wuwa/Client"
 
-    if test -n "$_flag_install"
-        set exe (path resolve -- "$_flag_install")
+    if set -q _flag_install
+        set -l installer $_flag_install
+        if test -z "$installer"; and test (count $argv) -ge 1; and string match -qir '\.exe$' -- $argv[1]
+            set installer $argv[1]
+            set -e argv[1]
+        end
+
+        if test -z "$installer"
+            set -l cache_home $XDG_CACHE_HOME
+            test -n "$cache_home"; or set cache_home $HOME/.cache
+            # Keep the installer under $HOME: pressure-vessel isolates /tmp, so
+            # umu-run cannot see files downloaded there.
+            set installer "$cache_home/games/WutheringWavesLauncher.exe"
+            _wuwa_launcher_download "$installer" "$name"
+            or return $status
+            # Pass the downloaded path to the detached rerun so it does not download again.
+            set -l rerun_args
+            for arg in $launch_args
+                if test "$arg" = --install; or test "$arg" = --install=
+                    set -a rerun_args "--install=$installer"
+                else
+                    set -a rerun_args $arg
+                end
+            end
+            set launch_args $rerun_args
+        end
+
+        set exe (path resolve -- "$installer")
         if not test -f "$exe"
             echo "$name: installer not found at: $exe" >&2
             return 1
@@ -550,7 +631,7 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
         # Validate launcher and game data before detaching so a missing install
         # fails synchronously instead of spawning a background process or prefix.
         if not test -f "$exe"
-            echo "$name: launcher not found at: $exe (run '$name --install <installer.exe>' first)" >&2
+            echo "$name: launcher not found at: $exe (run '$name --install' first)" >&2
             return 1
         end
         _wuwa_launcher_dll "$launcher_dir" "$name" >/dev/null
@@ -560,9 +641,6 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
             return 1
         end
     end
-
-    _game_resolve_proton "$proton" >/dev/null
-    or return 1
 
     if not contains -- --wait $launch_args
         _game_detach $name $launch_args
@@ -583,7 +661,7 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
         set -a run_args --labwc
     end
 
-    if test -n "$_flag_install"
+    if set -q _flag_install
         _game_run \
             --name "$name" \
             --exe "$exe" \
@@ -651,7 +729,7 @@ function _game_download_installer --description "Download an official game launc
     set -l dl_status $status
     if test $dl_status -eq 75
         echo "$name: another download is already in progress" >&2
-        return 1
+        return 75
     end
     if test $dl_status -ne 0
         rm -f "$tmp" "$tmp.aria2"
