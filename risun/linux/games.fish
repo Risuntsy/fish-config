@@ -293,8 +293,47 @@ function _game_normalize_kill_flag --description "Rewrite standalone -k before -
     end
 end
 
-function _game_kill --description "Kill the wineserver for a game prefix"
-    argparse 'prefix=' 'proton=' -- $argv
+function _game_kill_lock_holders --description "Terminate detached launcher process trees still holding a lock file"
+    set -l lock $argv[1]
+    test -f "$lock"; or return 1
+    set -l holders (fuser "$lock" 2>/dev/null | string match -ra '[0-9]+')
+    test (count $holders) -gt 0; or return 1
+
+    # Walk descendants so nested bwrap/pv-adverb/wineserver children in their
+    # own sessions are also stopped when wineserver -k could not reach them.
+    set -l queue $holders
+    set -l all $holders
+    while test (count $queue) -gt 0
+        set -l pid $queue[1]
+        set -e queue[1]
+        for child in (pgrep -P "$pid" 2>/dev/null)
+            if not contains -- "$child" $all
+                set -a all $child
+                set -a queue $child
+            end
+        end
+    end
+
+    set -l reversed
+    for idx in (seq (count $all) -1 1)
+        set -a reversed $all[$idx]
+    end
+    kill -TERM $reversed 2>/dev/null
+    sleep 1
+    set -l remaining
+    for pid in $reversed
+        if kill -0 "$pid" 2>/dev/null
+            set -a remaining $pid
+        end
+    end
+    if test (count $remaining) -gt 0
+        kill -KILL $remaining 2>/dev/null
+    end
+    return 0
+end
+
+function _game_kill --description "Kill the wineserver (and any lingering lock holders) for a game prefix"
+    argparse 'prefix=' 'proton=' 'name=' -- $argv
     or return 1
 
     set -l proton $DEFAULT_GAME_PROTON
@@ -305,6 +344,27 @@ function _game_kill --description "Kill the wineserver for a game prefix"
     set -lx PROTONPATH $proton
     set -lx WINEPREFIX $_flag_prefix
     wineserver_kill
+    set -l kill_status $status
+
+    # If the prefix was started with another Proton build or already deleted,
+    # wineserver -k cannot reach it; fall back to stopping the detached tree
+    # holding the command's lock file.
+    if test -n "$_flag_name"
+        set -l state_home $XDG_STATE_HOME
+        test -n "$state_home"; or set state_home $HOME/.local/state
+        set -l lock "$state_home/games/$_flag_name.lock"
+        if test -f "$lock"; and not flock -n "$lock" true 2>/dev/null
+            if test $kill_status -eq 0
+                sleep 1
+            end
+            if not flock -n "$lock" true 2>/dev/null
+                _game_kill_lock_holders "$lock"
+                and set kill_status 0
+            end
+        end
+    end
+
+    return $kill_status
 end
 
 # --- Wuthering Waves ---------------------------------------------------------
@@ -569,7 +629,7 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
     test -n "$_flag_proton"; and set proton $_flag_proton
 
     if set -q _flag_kill
-        _game_kill --prefix "$prefix" --proton "$proton"
+        _game_kill --name "$name" --prefix "$prefix" --proton "$proton"
         return
     end
 
@@ -985,7 +1045,7 @@ function symphonic_rain --description "Set up, launch, or stop Symphonic Rain"
     or return 1
 
     if set -q _flag_kill
-        _game_kill --prefix "$prefix" --proton "$proton"
+        _game_kill --name symphonic_rain --prefix "$prefix" --proton "$proton"
         return
     end
 
