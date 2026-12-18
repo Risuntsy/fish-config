@@ -54,7 +54,7 @@ function _game_refresh_stale_prefix --description "Refresh a prefix via wine.inf
 
     if test -f "$prefix/system.reg"
         and grep -q '^\[SamSsService\]' "$wine_inf"
-        and not grep -q 'Services\\\\SamSs\]' "$prefix/system.reg"
+        and not grep -qF 'Services\\\\SamSs]' "$prefix/system.reg"
         echo "game_proton: resetting .update-timestamp in $prefix to register SamSs" >&2
         echo 0 >"$prefix/.update-timestamp"
     end
