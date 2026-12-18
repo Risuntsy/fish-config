@@ -1050,7 +1050,9 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
     set -l launcher_dir (_wuwa_launcher_dir "$prefix")
     test -n "$_flag_launcher_dir"; and set launcher_dir $_flag_launcher_dir
 
-    set -l proton $DEFAULT_GAME_PROTON
+    # KuroGames Launcher 3.2+ WebView2 133 fails CreateCoreWebView2ControllerAsync
+    # (0x80070578 Invalid window handle) under dwproton-11.0-19; default to ge.
+    set -l proton ge
     test -n "$_flag_proton"; and set proton $_flag_proton
 
     if set -q _flag_kill
