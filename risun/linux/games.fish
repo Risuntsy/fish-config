@@ -2046,22 +2046,108 @@ function _silver_palace_launcher_dir --description "Resolve the Silver Palace la
     echo "$prefix/drive_c/Program Files/Silver Palace"
 end
 
-function _silver_palace_link_game --description "Symlink the shared Silver Palace install into a launcher prefix"
-    argparse 'launcher-dir=' -- $argv
+# Silver Palace's in-game hot-patcher (HeArchive) rejects any symlink / reparse
+# point in the game directory path (Error Code: 108). Keep the shared game data
+# in ~/Games/.bin/Silver Palace without symlinking it inside drive_c: bind the
+# launcher directly to X:\Games\.bin\Silver Palace via Proton's dosdevices/x:
+# mapping ($HOME) and remove any legacy drive_c symlink.
+function _silver_palace_bind_game --description "Bind Silver Palace launcher configs to X:\\Games\\.bin\\Silver Palace without a drive_c symlink"
+    argparse 'prefix=' 'launcher-dir=' -- $argv
     or return 1
 
-    set -l src "$HOME/Games/.bin/Silver Palace"
-    if test -d "$src"
-        _game_link_dir --name silver_palace --src "$src" --dest "$_flag_launcher_dir/Silver Palace"
-        or return 1
+    set -l prefix $_flag_prefix
+    set -l launcher_dir $_flag_launcher_dir
+    set -l legacy_link "$launcher_dir/Silver Palace"
+    if test -L "$legacy_link"
+        rm -f "$legacy_link"
+        echo "silver_palace: removed legacy symlink: $legacy_link" >&2
     end
+
+    set -l src "$HOME/Games/.bin/Silver Palace"
+    test -d "$src"; or return 0
+
+    set -l dosdevices "$prefix/dosdevices"
+    if test -d "$dosdevices"
+        set -l home_real (path resolve -- "$HOME")
+        if not test -e "$dosdevices/x:"; or test (path resolve -- "$dosdevices/x:") != "$home_real"
+            ln -sfn -- "$home_real" "$dosdevices/x:"
+            or return 1
+        end
+    end
+
+    set -l win_path 'X:\Games\.bin\Silver Palace'
+    set -l app_path 'X:/Games/.bin/Silver Palace'
+    set -l binding "$prefix/drive_c/users/steamuser/AppData/Roaming/SilverPalaceLauncherGlobal/game_install_binding.conf.dat"
+    set -l app_confs (path filter -f "$launcher_dir"/*.*.*.*/app.conf.dat)
+
+    set -l needs_update 0
+    if not test -f "$binding"
+        or not grep -qF '"SilverPalacerPath":"X:\\\\Games\\\\.bin\\\\Silver Palace"' "$binding" 2>/dev/null
+        set needs_update 1
+    else
+        for conf in $app_confs
+            if not grep -qF '"SilverPalacerPath":"X:/Games/.bin/Silver Palace"' "$conf" 2>/dev/null
+                set needs_update 1
+                break
+            end
+        end
+    end
+    test $needs_update -eq 0; and return 0
+
+    uv run --no-project python -c '
+import hashlib, json, pathlib, sys
+
+win_path, app_path, binding_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+app_confs = [pathlib.Path(p) for p in sys.argv[4:]]
+
+def write_signed(path: pathlib.Path, obj) -> None:
+    payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{payload}\n{digest}", encoding="utf-8")
+
+binding = pathlib.Path(binding_arg)
+items = None
+if binding.is_file():
+    try:
+        first = binding.read_text(encoding="utf-8").splitlines()[0]
+        parsed = json.loads(first)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed[0]["SilverPalacerPath"] = win_path
+            items = parsed
+    except Exception:
+        items = None
+if items is None:
+    items = [{"SilverPalacerPath": win_path, "version": 1}]
+write_signed(binding, items)
+
+for conf in app_confs:
+    try:
+        first = conf.read_text(encoding="utf-8").splitlines()[0]
+        parsed = json.loads(first)
+        if not isinstance(parsed, list):
+            continue
+    except Exception:
+        continue
+    updated = False
+    for entry in parsed:
+        if isinstance(entry, dict) and "SilverPalacerPath" in entry:
+            entry["SilverPalacerPath"] = app_path
+            updated = True
+            break
+    if not updated:
+        parsed.insert(0, {"SilverPalacerPath": app_path})
+    write_signed(conf, parsed)
+' "$win_path" "$app_path" "$binding" $app_confs
+    or return 1
+    echo "silver_palace: bound game path to $win_path" >&2
 end
 
-# With no action flag this launches the installed launcher, self-healing game
-# links first. --install and --kill each do only their own job and are exclusive.
-# --install downloads the latest official installer when no .exe path is given,
-# runs it in the prefix, verifies Launcher.exe was installed, and auto-links the
-# shared game directory.
+# With no action flag this launches the installed launcher, self-healing the
+# game path binding first. --install and --kill each do only their own job and
+# are exclusive. --install downloads the latest official installer when no .exe
+# path is given, runs it in the prefix, verifies Launcher.exe was installed,
+# and binds the shared game directory via X:\Games\.bin\Silver Palace.
 function silver_palace --description "Install, launch, or kill Silver Palace via umu-run"
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
@@ -2129,7 +2215,7 @@ function silver_palace --description "Install, launch, or kill Silver Palace via
         _game_detach silver_palace $launch_args
         set -l detach_status $status
         if test $detach_status -eq 0; and set -q _flag_install
-            echo "silver_palace: close the installer window once installation completes; post-install verification and game link run automatically"
+            echo "silver_palace: close the installer window once installation completes; post-install verification and game path binding run automatically"
         end
         return $detach_status
     end
@@ -2158,11 +2244,11 @@ function silver_palace --description "Install, launch, or kill Silver Palace via
             return 1
         end
 
-        _silver_palace_link_game --launcher-dir "$installed_dir"
+        _silver_palace_bind_game --prefix "$prefix" --launcher-dir "$installed_dir"
         return
     end
 
-    _silver_palace_link_game --launcher-dir "$launcher_dir"
+    _silver_palace_bind_game --prefix "$prefix" --launcher-dir "$launcher_dir"
     or return 1
 
     _game_run \
