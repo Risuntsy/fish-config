@@ -635,17 +635,19 @@ function wuwa_daily_kill --description "Stop Wuthering Waves daily by killing it
     _game_kill --prefix "$HOME/Games/wuwa_daily" $argv
 end
 
-# --- Hypergryph Launcher ----------------------------------------------------
+function _game_download_installer --description "Download an official game launcher installer with flock"
+    argparse 'name=' 'url=' 'dest=' -- $argv
+    or return 1
 
-function _hypergryph_launcher_download --description "Download the latest official Hypergryph Launcher installer"
-    set -l dest $argv[1]
+    set -l name $_flag_name
+    set -l url $_flag_url
+    set -l dest $_flag_dest
     set -l cache_dir (path dirname -- "$dest")
     mkdir -p "$cache_dir"
     or return 1
 
     set -l tmp "$dest.part"
     set -l lock "$dest.lock"
-    set -l url "https://launcher.hypergryph.com/launcher/get_latest_launcher?appcode=abYeZZ16BPluCFyT&channel=1&sub_channel=1"
 
     set -l dl_cmd
     if command -q aria2c
@@ -657,23 +659,32 @@ function _hypergryph_launcher_download --description "Download the latest offici
         set dl_cmd curl -fL --progress-bar -o "$tmp" "$url"
     end
 
-    echo "hypergryph_launcher: downloading official installer to: $dest" >&2
+    echo "$name: downloading official installer to: $dest" >&2
     # Run directly in the foreground (not inside command substitution) so Ctrl-C
     # reaches the downloader immediately; flock prevents concurrent downloads.
     flock -n -E 75 "$lock" $dl_cmd
     set -l dl_status $status
     if test $dl_status -eq 75
-        echo "hypergryph_launcher: another download is already in progress" >&2
+        echo "$name: another download is already in progress" >&2
         return 1
     end
     if test $dl_status -ne 0
         rm -f "$tmp" "$tmp.aria2"
-        echo "hypergryph_launcher: failed to download installer" >&2
+        echo "$name: failed to download installer" >&2
         return $dl_status
     end
 
     mv -f "$tmp" "$dest"
     or return 1
+end
+
+# --- Hypergryph Launcher ----------------------------------------------------
+
+function _hypergryph_launcher_download --description "Download the latest official Hypergryph Launcher installer"
+    _game_download_installer \
+        --name hypergryph_launcher \
+        --url "https://launcher.hypergryph.com/launcher/get_latest_launcher?appcode=abYeZZ16BPluCFyT&channel=1&sub_channel=1" \
+        --dest "$argv[1]"
 end
 
 # With no action flag this launches the launcher. --install and --kill each do
@@ -969,4 +980,140 @@ end
 
 function symphonic_rain_kill --description "Stop Symphonic Rain by killing its wineserver"
     symphonic_rain --kill $argv
+end
+
+# --- Silver Palace -----------------------------------------------------------
+
+function _silver_palace_download --description "Download the latest official Silver Palace Global launcher installer"
+    _game_download_installer \
+        --name silver_palace \
+        --url "https://hestore.elementagames.com/api/he/download?appId=sdk_launchen_prod&source=KHNpZ21vYnx8KQ&platform=global_prod" \
+        --dest "$argv[1]"
+end
+
+function _silver_palace_launcher_dir --description "Resolve the Silver Palace launcher directory in a WINEPREFIX"
+    set -l prefix $argv[1]
+    if test -f "$prefix/system.reg"
+        set -l reg_paths (awk '
+            /^\[/ {
+                lc = tolower($0)
+                in_sec = (lc ~ /silverpalacelauncherglobal\]/ || lc ~ /uninstallsilverpalacelauncher\]/)
+                next
+            }
+            in_sec && /^"(InstallLocation|InstallPath)"=".*"$/ {
+                sub(/^"[^"]+"="/, "")
+                sub(/"$/, "")
+                if ($0 != "") print
+            }
+        ' "$prefix/system.reg")
+        for win_path in $reg_paths
+            set -l norm (string replace -a '\\\\' '/' -- "$win_path")
+            set norm (string replace -a '\\' '/' -- "$norm")
+            set norm (string trim -r -c '/' -- "$norm")
+            if set -l parts (string match -r '^([A-Za-z]):/(.*)$' -- "$norm")
+                set -l drive (string lower -- "$parts[2]")
+                set -l resolved (path resolve -- "$prefix/dosdevices/$drive:/$parts[3]")
+                if test -f "$resolved/Launcher.exe"
+                    echo "$resolved"
+                    return 0
+                end
+            end
+        end
+    end
+
+    for candidate in \
+        "$prefix/drive_c/Program Files/SilverPalaceLauncherGlobal" \
+        "$prefix/drive_c/Program Files/Silver Palace" \
+        "$prefix/drive_c/SilverPalaceLauncherGlobal" \
+        "$prefix/drive_c/Silver Palace"
+        if test -f "$candidate/Launcher.exe"
+            echo "$candidate"
+            return 0
+        end
+    end
+
+    echo "$prefix/drive_c/Program Files/Silver Palace"
+end
+
+# With no action flag this launches the installed launcher. --install and --kill
+# each do only their own job and are exclusive. --install downloads the latest
+# official installer when no .exe path is given, then runs it in the prefix so
+# the user can click through installation manually.
+function silver_palace --description "Install, launch, or kill Silver Palace via umu-run"
+    # argparse consumes the flags; keep them for the detached rerun.
+    set -l launch_args $argv
+    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
+    argparse --ignore-unknown --exclusive install,kill 'install=?' 'kill' 'proton=' -- $norm_args
+    or return 1
+
+    set -l prefix "$HOME/Games/silver_palace"
+    set -l proton $DEFAULT_GAME_PROTON
+    test -n "$_flag_proton"; and set proton $_flag_proton
+
+    if set -q _flag_kill
+        _game_kill --prefix "$prefix" --proton "$proton" $argv
+        return
+    end
+
+    set -l exe
+    set -l cwd_args
+    set -l install_run_args
+
+    if set -q _flag_install
+        set -l installer $_flag_install
+        if test -z "$installer"; and test (count $argv) -ge 1; and string match -qir '\.exe$' -- $argv[1]
+            set installer $argv[1]
+            set -e argv[1]
+        end
+
+        if test -z "$installer"
+            set -l cache_home $XDG_CACHE_HOME
+            test -n "$cache_home"; or set cache_home $HOME/.cache
+            # Keep the installer under $HOME: pressure-vessel isolates /tmp, so
+            # umu-run cannot see files downloaded there.
+            set installer "$cache_home/games/SilverPalaceLauncher.exe"
+            _silver_palace_download "$installer"
+            or return $status
+            # Pass the downloaded path to the detached rerun so it does not download again.
+            set -l rerun_args
+            for arg in $launch_args
+                if test "$arg" = --install; or test "$arg" = --install=
+                    set -a rerun_args "--install=$installer"
+                else
+                    set -a rerun_args $arg
+                end
+            end
+            set launch_args $rerun_args
+        end
+
+        set exe (path resolve -- "$installer")
+        if not test -f "$exe"
+            echo "silver_palace: installer not found at: $exe" >&2
+            return 1
+        end
+        # Installers need no GameMode, run better on X11, and can use host 64-bit libraries.
+        set install_run_args --disable-gamemode --disable-wayland --env PROTON_USE_WOW64=1
+    else
+        set -l launcher_dir (_silver_palace_launcher_dir "$prefix")
+        set exe "$launcher_dir/Launcher.exe"
+        if not test -f "$exe"
+            echo "silver_palace: launcher not found at: $exe (run 'silver_palace --install' first)" >&2
+            return 1
+        end
+        set cwd_args --cwd "$launcher_dir"
+    end
+
+    if not contains -- --wait $launch_args
+        _game_detach silver_palace $launch_args
+        return
+    end
+
+    _game_run \
+        --name silver_palace \
+        --exe "$exe" \
+        --prefix "$prefix" \
+        --proton "$proton" \
+        $cwd_args \
+        $install_run_args \
+        $argv
 end

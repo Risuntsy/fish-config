@@ -1,5 +1,5 @@
 # Loaded by risun/import.fish with the other Linux configuration files.
-for game in alice_in_cradle hypergryph_launcher hypergryph_launcher_daily naraka re1999 wuwa wuwa_daily
+for game in alice_in_cradle hypergryph_launcher hypergryph_launcher_daily naraka re1999 silver_palace wuwa wuwa_daily
     set -l labwc_only " (labwc only)"
     set -l headless_only " (headless labwc only)"
     if contains -- $game hypergryph_launcher_daily wuwa_daily
@@ -51,6 +51,13 @@ set -l re1999_action '__fish_seen_argument -l install -s k -l kill'
 complete -c re1999 -l install -d "Run a Reverse: 1999 installer .exe in the game prefix" \
     -r -F -a '(__fish_complete_suffix .exe)'
 complete -c re1999 -n "not $re1999_action" -s k -l kill -d "Kill the game's wineserver"
+
+set -l silver_palace_action '__fish_seen_argument -l install -s k -l kill'
+# No condition on --install: it would also hide the .exe paths after the flag.
+complete -c silver_palace -l install -d "Download and run the Silver Palace installer (or a local .exe)" \
+    -F -a '(__fish_complete_suffix .exe)'
+complete -c silver_palace -n "not $silver_palace_action" -s k -l kill -d "Kill the launcher's wineserver"
+complete -c silver_palace -l session-id -r -d "Register the nested labwc session by ID"
 
 # wuwa_launcher: one action at a time; plain launch accepts the usual game flags.
 set -l wuwa_launcher_action '__fish_seen_argument -l install -l patch -l restore -s k -l kill'
