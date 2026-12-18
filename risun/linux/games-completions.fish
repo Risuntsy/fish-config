@@ -68,8 +68,8 @@ for launcher in wuwa_launcher wuwa_launcher_daily
     # No condition on --install: it would also hide the .exe paths after the flag.
     complete -c $launcher -l install -d "Download and run the Wuthering Waves installer (or a local .exe)" \
         -F -a '(__fish_complete_suffix .exe)'
-    complete -c $launcher -n "not $wuwa_launcher_action" -l patch -d "Apply the WebView2, WPF, and launcher_main.dll fixes only"
-    complete -c $launcher -n "not $wuwa_launcher_action" -l restore -d "Restore the unpatched launcher_main.dll"
+    complete -c $launcher -n "not $wuwa_launcher_action" -l patch -d "Apply game link, WebView2 runtime, WPF, and launcher DLL fixes only"
+    complete -c $launcher -n "not $wuwa_launcher_action" -l restore -d "Restore the unpatched launcher DLLs"
     complete -c $launcher -n "not $wuwa_launcher_action" -s k -l kill -d "Kill the launcher's wineserver"
     complete -c $launcher -l proton -r -a 'dw ge' -d "Proton family (system first) or build directory"
     complete -c $launcher -n '__fish_not_contain_opt -s k kill' -l launcher-dir -r -a '(__fish_complete_directories)' \

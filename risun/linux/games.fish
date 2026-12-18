@@ -293,46 +293,118 @@ function _game_normalize_kill_flag --description "Rewrite standalone -k before -
     end
 end
 
-function _game_kill_lock_holders --description "Terminate detached launcher process trees still holding a lock file"
-    set -l lock $argv[1]
-    test -f "$lock"; or return 1
-    set -l holders (fuser "$lock" 2>/dev/null | string match -ra '[0-9]+')
-    test (count $holders) -gt 0; or return 1
+function _game_kill_trees --description "Terminate detached launcher process trees cleanly"
+    set -l initial
+    for pid in $argv
+        if test -n "$pid"; and test "$pid" != "$fish_pid"; and not contains -- "$pid" $initial
+            set -a initial $pid
+        end
+    end
+    test (count $initial) -gt 0; or return 1
 
-    # Walk descendants so nested bwrap/pv-adverb/wineserver children in their
-    # own sessions are also stopped when wineserver -k could not reach them.
-    set -l queue $holders
-    set -l all $holders
+    # Walk descendants of every candidate PID. fuser returns both the wrapper
+    # fish process and any children that inherited the lock fd, so prune child
+    # PIDs out of $roots to ensure descendants are stopped before their wrapper
+    # (allowing _wuwa_with_saved to restore state and release locks cleanly).
+    set -l queue $initial
+    set -l seen $initial
+    set -l descendants
     while test (count $queue) -gt 0
         set -l pid $queue[1]
         set -e queue[1]
         for child in (pgrep -P "$pid" 2>/dev/null)
-            if not contains -- "$child" $all
-                set -a all $child
+            if test "$child" = "$fish_pid"
+                continue
+            end
+            contains -- "$child" $descendants; or set -a descendants $child
+            if not contains -- "$child" $seen
+                set -a seen $child
                 set -a queue $child
             end
         end
     end
 
-    set -l reversed
-    for idx in (seq (count $all) -1 1)
-        set -a reversed $all[$idx]
-    end
-    kill -TERM $reversed 2>/dev/null
-    sleep 1
-    set -l remaining
-    for pid in $reversed
-        if kill -0 "$pid" 2>/dev/null
-            set -a remaining $pid
+    set -l roots
+    for pid in $initial
+        if not contains -- "$pid" $descendants
+            set -a roots $pid
         end
     end
-    if test (count $remaining) -gt 0
-        kill -KILL $remaining 2>/dev/null
+
+    if test (count $descendants) -gt 0
+        set -l rev_desc
+        for idx in (seq (count $descendants) -1 1)
+            set -a rev_desc $descendants[$idx]
+        end
+        kill -TERM $rev_desc 2>/dev/null
+        for tick in (seq 15)
+            set -l alive 0
+            for pid in $rev_desc
+                if kill -0 "$pid" 2>/dev/null
+                    set alive 1
+                    break
+                end
+            end
+            test $alive -eq 0; and break
+            sleep 0.1
+        end
+        set -l stubborn_desc
+        for pid in $rev_desc
+            if kill -0 "$pid" 2>/dev/null
+                set -a stubborn_desc $pid
+            end
+        end
+        if test (count $stubborn_desc) -gt 0
+            kill -KILL $stubborn_desc 2>/dev/null
+        end
+
+        # Allow root fish wrappers to finish cleanup traps / restore calls.
+        for tick in (seq 10)
+            set -l alive 0
+            for pid in $roots
+                if kill -0 "$pid" 2>/dev/null
+                    set alive 1
+                    break
+                end
+            end
+            test $alive -eq 0; and break
+            sleep 0.1
+        end
+    end
+
+    set -l remaining_roots
+    for pid in $roots
+        if kill -0 "$pid" 2>/dev/null
+            set -a remaining_roots $pid
+        end
+    end
+    if test (count $remaining_roots) -gt 0
+        kill -TERM $remaining_roots 2>/dev/null
+        for tick in (seq 10)
+            set -l alive 0
+            for pid in $remaining_roots
+                if kill -0 "$pid" 2>/dev/null
+                    set alive 1
+                    break
+                end
+            end
+            test $alive -eq 0; and break
+            sleep 0.1
+        end
+        set -l stubborn_roots
+        for pid in $remaining_roots
+            if kill -0 "$pid" 2>/dev/null
+                set -a stubborn_roots $pid
+            end
+        end
+        if test (count $stubborn_roots) -gt 0
+            kill -KILL $stubborn_roots 2>/dev/null
+        end
     end
     return 0
 end
 
-function _game_kill --description "Kill the wineserver (and any lingering lock holders) for a game prefix"
+function _game_kill --description "Kill the wineserver (and any lingering detached processes) for a game prefix"
     argparse 'prefix=' 'proton=' 'name=' -- $argv
     or return 1
 
@@ -346,21 +418,42 @@ function _game_kill --description "Kill the wineserver (and any lingering lock h
     wineserver_kill
     set -l kill_status $status
 
-    # If the prefix was started with another Proton build or already deleted,
-    # wineserver -k cannot reach it; fall back to stopping the detached tree
-    # holding the command's lock file.
+    # If the prefix was started with another Proton build, or the prefix / lock
+    # file was removed while running, wineserver -k cannot reach it; fall back
+    # to stopping any lock holders or detached `fish --command <name> --wait`
+    # process trees.
     if test -n "$_flag_name"
         set -l state_home $XDG_STATE_HOME
         test -n "$state_home"; or set state_home $HOME/.local/state
         set -l lock "$state_home/games/$_flag_name.lock"
+        set -l escaped_name (string escape --style=regex -- "$_flag_name")
+        set -l wait_pattern "^fish --command $escaped_name --wait(\$| )"
+
+        if test $kill_status -eq 0
+            for tick in (seq 20)
+                set -l still_running 0
+                if test -f "$lock"; and not flock -n "$lock" true 2>/dev/null
+                    set still_running 1
+                else if pgrep -f -- "$wait_pattern" >/dev/null 2>&1
+                    set still_running 1
+                end
+                test $still_running -eq 0; and break
+                sleep 0.1
+            end
+        end
+
+        set -l roots
         if test -f "$lock"; and not flock -n "$lock" true 2>/dev/null
-            if test $kill_status -eq 0
-                sleep 1
+            for pid in (fuser "$lock" 2>/dev/null | string match -ra '[0-9]+')
+                contains -- "$pid" $roots; or set -a roots $pid
             end
-            if not flock -n "$lock" true 2>/dev/null
-                _game_kill_lock_holders "$lock"
-                and set kill_status 0
-            end
+        end
+        for pid in (pgrep -f -- "$wait_pattern" 2>/dev/null)
+            contains -- "$pid" $roots; or set -a roots $pid
+        end
+        if test (count $roots) -gt 0
+            _game_kill_trees $roots
+            and set kill_status 0
         end
     end
 
@@ -451,15 +544,22 @@ end
 # Run the official Wuthering Waves launcher under Proton (desktop and daily
 # labwc prefixes are kept separate, sharing $HOME/Games/.bin/wuwa via symlinks
 # and swapping Client/Saved through _wuwa_with_saved).
-# Run the downloaded installer once with --install, then launch without it.
+# Run --install once (downloads the official installer, caches WebView2, and
+# applies all links/registry/WebView2/DLL fixes on exit), then launch normally.
 #
-# Out of the box the launcher window never opens under Wine, and the WPF
-# updater crashes in DXVK D3D9 (CreateOffscreenPlainSurface self-copying a
-# read-only user memory pointer). The workarounds are to report Windows 7 to
-# WebView2, force WPF software rendering via Avalon.Graphics, and binary-patch
-# launcher_main.dll (github.com/timetetng/wutheringwaves-cli-manager
-# docs/wuwa-launcher.md). All are checked before every launch because a
-# launcher update ships a fresh DLL.
+# Out of the box the launcher window fails under Wine:
+# 1. KuroGames Launcher 3.2+ does not bundle KRWebViewRuntime; without it,
+#    MainWindow closes after ~64ms and hands off to a broken in-Wine WebView2
+#    downloader.
+# 2. WPF crashes in DXVK D3D9 (CreateOffscreenPlainSurface self-copying a
+#    read-only user memory pointer) and transparent WPF windows never render.
+# The workarounds are to unpack Kuro's official KRWebViewRuntime into the
+# active version directory, report Windows 7 to WebView2, force WPF software
+# rendering via Avalon.Graphics, and binary-patch AllowsTransparency in
+# launcher_main.dll and launcher_updater.dll
+# (github.com/timetetng/wutheringwaves-cli-manager docs/wuwa-launcher.md).
+# All fixes and game symlinks are self-healed on every launch so launcher or
+# game updates cannot leave the prefix broken.
 # The launcher keeps each release in a version directory; use the newest.
 function _wuwa_launcher_dir --description "Resolve the Wuthering Waves / KuroGames launcher directory in a WINEPREFIX"
     set -l prefix $argv[1]
@@ -505,7 +605,7 @@ function _wuwa_launcher_dir --description "Resolve the Wuthering Waves / KuroGam
     echo "$prefix/drive_c/Program Files/KuroGames Launcher"
 end
 
-function _wuwa_launcher_dll --description "Print the newest launcher_main.dll path"
+function _wuwa_launcher_version_dir --description "Print the newest Kuro launcher version directory containing launcher_main.dll"
     set -l launcher_dir $argv[1]
     set -l name wuwa_launcher
     test (count $argv) -ge 2; and set name $argv[2]
@@ -520,27 +620,254 @@ function _wuwa_launcher_dll --description "Print the newest launcher_main.dll pa
         echo "$name: launcher_main.dll not found at: $dll" >&2
         return 1
     end
-    echo "$dll"
+    echo "$version_dir"
 end
 
-function _wuwa_launcher_restore --description "Restore launcher_main.dll from its .bak"
+function _wuwa_launcher_dll --description "Print the newest launcher_main.dll path"
+    set -l version_dir (_wuwa_launcher_version_dir $argv)
+    or return 1
+    echo "$version_dir/launcher_main.dll"
+end
+
+function _wuwa_link_game --description "Symlink the shared Wuthering Waves install into a launcher prefix"
+    argparse 'name=' 'prefix=' 'launcher-dir=' 'allow-missing' -- $argv
+    or return 1
+
+    set -l name wuwa_launcher
+    test -n "$_flag_name"; and set name $_flag_name
+    set -l prefix $_flag_prefix
+    set -l launcher_dir $_flag_launcher_dir
+    set -l game_src "$HOME/Games/.bin/wuwa"
+
+    if not test -d "$game_src/Client"
+        if set -q _flag_allow_missing
+            echo "$name: shared game data not found at $game_src/Client, skipping link" >&2
+            return 0
+        end
+        echo "$name: game data not found at: $game_src/Client" >&2
+        return 1
+    end
+
+    set -l src_real (path resolve -- "$game_src")
+    set -l targets "$launcher_dir/Wuthering Waves Game"
+    set -l legacy_target "$prefix/drive_c/Program Files/Wuthering Waves/Wuthering Waves Game"
+    if test (path normalize -- "$legacy_target") != (path normalize -- "$targets[1]")
+        set -a targets "$legacy_target"
+    end
+
+    for dest in $targets
+        set -l parent (path dirname -- "$dest")
+        mkdir -p "$parent"
+        or return 1
+
+        if test -L "$dest"
+            if test (path resolve -- "$dest") = "$src_real"
+                continue
+            end
+        else if test -e "$dest"
+            # Replace an empty placeholder directory created by the launcher,
+            # but never clobber a non-empty real directory.
+            if test -d "$dest"; and test -z (find "$dest" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)
+                rmdir "$dest"
+                or return 1
+            else
+                echo "$name: skipping non-symlink game path: $dest" >&2
+                continue
+            end
+        end
+
+        ln -sfrT -- "$game_src" "$dest"
+        or begin
+            echo "$name: failed to link $dest -> $game_src" >&2
+            return 1
+        end
+        echo "$name: linked $dest -> $game_src" >&2
+    end
+
+    # Keep KRWebClient's bitmap fallback enabled so in-game webviews render
+    # even after game updates recreate KRSDKWebViewOSR.
+    set -l webclient "$game_src/Client/Binaries/Win64/ThirdParty/KrPcSdk_Mainland/KRSDKRes/KRSDKWebViewOSR/KRWebClient.exe"
+    set -l flag_file (path dirname -- "$webclient")/usebitmap.flag
+    if test -f "$webclient"; and not test -f "$flag_file"
+        touch "$flag_file"
+    end
+end
+
+function _wuwa_webview_download --description "Download Kuro's official KRWebViewRuntime.zip archive"
+    set -l dest $argv[1]
+    set -l name wuwa_launcher
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    set -l meta_url "https://prod-cn-alicdn-gamestarter.kurogame.com/launcher/launcher/10003_Y8xXrXk65DqFHEDgApn3cpK5lfczpFx5/G152/index.json"
+    set -l expected_md5 ""
+    set -l runtime_version ""
+    set -l urls
+
+    set -l json (curl -fsSL --compressed "$meta_url" 2>/dev/null)
+    if test $status -eq 0; and test -n "$json"
+        if command -q jq
+            set runtime_version (printf '%s' "$json" | jq -r '.experiment.componentList[]? | select(.Id == "KRWebViewRuntime") | .version // empty' | head -n1)
+            set expected_md5 (printf '%s' "$json" | jq -r '.experiment.componentList[]? | select(.Id == "KRWebViewRuntime") | .md5 // empty' | head -n1)
+            set -l rel_path (printf '%s' "$json" | jq -r '.experiment.componentList[]? | select(.Id == "KRWebViewRuntime") | .path // empty' | head -n1)
+            if test -n "$rel_path"
+                for cdn in (printf '%s' "$json" | jq -r '.default.cdnList[]?.url // empty | select(startswith("http"))')
+                    set -l base (string trim -r -c '/' -- "$cdn")
+                    set -l rel (string trim -l -c '/' -- "$rel_path")
+                    set -a urls "$base/$rel"
+                end
+            end
+        else
+            set -l parsed (printf '%s' "$json" | uv run --no-project python -c '
+import json, sys
+data = json.load(sys.stdin)
+comps = data.get("experiment", {}).get("componentList") or []
+comp = next((c for c in comps if c.get("Id") == "KRWebViewRuntime"), None) or {}
+print(comp.get("version") or "")
+print(comp.get("md5") or "")
+rel = (comp.get("path") or "").lstrip("/")
+if rel:
+    for item in data.get("default", {}).get("cdnList") or []:
+        url = item.get("url")
+        if isinstance(url, str) and url.startswith(("https://", "http://")):
+            print(url.rstrip("/") + "/" + rel)
+')
+            if test $status -eq 0; and test (count $parsed) -ge 2
+                set runtime_version $parsed[1]
+                set expected_md5 $parsed[2]
+                if test (count $parsed) -ge 3
+                    set urls $parsed[3..]
+                end
+            end
+        end
+    end
+
+    if test (count $urls) -eq 0
+        set urls \
+            "https://pcdownload-aliyun.aki-game.com/launcher/environment/KRWebViewRuntime.zip" \
+            "https://pcdownload-huoshan.aki-game.com/launcher/environment/KRWebViewRuntime.zip" \
+            "https://pcdownload-qcloud.aki-game.com/launcher/environment/KRWebViewRuntime.zip"
+    end
+
+    test -n "$runtime_version"; and echo "$name: official KRWebViewRuntime version: $runtime_version" >&2
+
+    for url in $urls
+        _game_download_installer --name "$name" --label "WebView2 runtime" --url "$url" --dest "$dest"
+        set -l dl_status $status
+        if test $dl_status -eq 75
+            return 1
+        end
+        if test $dl_status -ne 0
+            continue
+        end
+        if test -n "$expected_md5"
+            set -l actual_md5 (md5sum "$dest" | string split ' ')[1]
+            if test (string lower -- "$actual_md5") != (string lower -- "$expected_md5")
+                echo "$name: KRWebViewRuntime.zip checksum mismatch (expected $expected_md5, got $actual_md5)" >&2
+                rm -f "$dest"
+                continue
+            end
+        end
+        return 0
+    end
+    return 1
+end
+
+function _wuwa_ensure_webview --description "Ensure KRWebViewRuntime is unpacked in the active launcher version directory"
+    set -l version_dir $argv[1]
+    set -l name wuwa_launcher
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    set -l runtime_dir "$version_dir/KRWebViewRuntime"
+    if test -f "$runtime_dir/msedgewebview2.exe"; and test -f "$runtime_dir/msedge.dll"
+        return 0
+    end
+
+    set -l cache_home $XDG_CACHE_HOME
+    test -n "$cache_home"; or set cache_home $HOME/.cache
+    set -l zip "$cache_home/games/KRWebViewRuntime.zip"
+
+    if not test -s "$zip"
+        _wuwa_webview_download "$zip" "$name"
+        or return 1
+    end
+
+    set -l tmp_dir "$version_dir/.KRWebViewRuntime.tmp"
+    for attempt in 1 2
+        rm -rf "$tmp_dir"
+        mkdir -p "$tmp_dir"
+        or return 1
+
+        if unzip -q -o "$zip" -d "$tmp_dir"
+            and test -f "$tmp_dir/msedgewebview2.exe"
+            and test -f "$tmp_dir/msedge.dll"
+            rm -rf "$runtime_dir"
+            mv "$tmp_dir" "$runtime_dir"
+            or return 1
+            echo "$name: installed KRWebViewRuntime into $runtime_dir" >&2
+            return 0
+        end
+
+        rm -rf "$tmp_dir"
+        if test $attempt -eq 1
+            echo "$name: cached KRWebViewRuntime.zip failed extraction, re-downloading" >&2
+            rm -f "$zip"
+            _wuwa_webview_download "$zip" "$name"
+            or return 1
+        end
+    end
+
+    echo "$name: failed to unpack KRWebViewRuntime into $runtime_dir" >&2
+    return 1
+end
+
+function _wuwa_patch_dll --description "Patch AllowsTransparency in a Kuro launcher WPF DLL"
+    set -l dll $argv[1]
+    set -l name wuwa_launcher
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    test -f "$dll"; or return 0
+    if not grep -qa (printf '\x12AllowsTransparency') "$dll"
+        return 0
+    end
+
+    # Same-length replacement, so perl does what the guide uses bbe for. The
+    # pattern only matches an unpatched DLL, so the .bak is always pristine.
+    cp -f "$dll" "$dll.bak"
+    or return 1
+    if not perl -0777 -pe 's/\x12AllowsTransparency/\x09IsEnabled\x1bA\x00\x03AAAAA/g' "$dll.bak" >"$dll"
+        cp -f "$dll.bak" "$dll"
+        echo "$name: failed to patch $dll" >&2
+        return 1
+    end
+    echo "$name: patched $dll"
+end
+
+function _wuwa_launcher_restore --description "Restore patched Kuro launcher DLLs from their .bak backups"
     set -l launcher_dir $argv[1]
     set -l name wuwa_launcher
     test (count $argv) -ge 2; and set name $argv[2]
 
-    set -l dll (_wuwa_launcher_dll "$launcher_dir" "$name")
+    set -l version_dir (_wuwa_launcher_version_dir "$launcher_dir" "$name")
     or return 1
-    if not test -f "$dll.bak"
-        echo "$name: no backup to restore at: $dll.bak" >&2
+
+    set -l restored 0
+    for dll_name in launcher_main.dll launcher_updater.dll
+        set -l dll "$version_dir/$dll_name"
+        if test -f "$dll.bak"
+            mv -f "$dll.bak" "$dll"
+            or return 1
+            echo "$name: restored $dll"
+            set restored 1
+        end
+    end
+    if test $restored -eq 0
+        echo "$name: no backup to restore in: $version_dir" >&2
         return 1
     end
-    mv -f "$dll.bak" "$dll"
-    or return 1
-    echo "$name: restored $dll"
 end
 
-function _wuwa_launcher_fix --description "Apply the WebView2, WPF, and launcher_main.dll workarounds"
-    argparse 'name=' 'prefix=' 'launcher-dir=' 'proton=' -- $argv
+function _wuwa_launcher_fix --description "Apply game link, WebView2 runtime, WPF, and launcher DLL workarounds"
+    argparse 'name=' 'prefix=' 'launcher-dir=' 'proton=' 'allow-missing-game' -- $argv
     or return 1
 
     set -l name wuwa_launcher
@@ -549,7 +876,12 @@ function _wuwa_launcher_fix --description "Apply the WebView2, WPF, and launcher
 
     # Verify launcher files first so missing data fails immediately without
     # initializing an empty Wine prefix or modifying registry entries.
-    set -l dll (_wuwa_launcher_dll "$_flag_launcher_dir" "$name")
+    set -l version_dir (_wuwa_launcher_version_dir "$_flag_launcher_dir" "$name")
+    or return 1
+
+    set -l link_args --name "$name" --prefix "$prefix" --launcher-dir "$_flag_launcher_dir"
+    set -q _flag_allow_missing_game; and set -a link_args --allow-missing
+    _wuwa_link_game $link_args
     or return 1
 
     set -l proton ""
@@ -581,20 +913,13 @@ function _wuwa_launcher_fix --description "Apply the WebView2, WPF, and launcher
         end
     end
 
-    if not grep -qa (printf '\x12AllowsTransparency') "$dll"
-        return 0
-    end
-
-    # Same-length replacement, so perl does what the guide uses bbe for. The
-    # pattern only matches an unpatched DLL, so the .bak is always pristine.
-    cp -f "$dll" "$dll.bak"
+    _wuwa_ensure_webview "$version_dir" "$name"
     or return 1
-    if not perl -0777 -pe 's/\x12AllowsTransparency/\x09IsEnabled\x1bA\x00\x03AAAAA/g' "$dll.bak" >"$dll"
-        cp -f "$dll.bak" "$dll"
-        echo "$name: failed to patch $dll" >&2
-        return 1
-    end
-    echo "$name: patched $dll"
+
+    _wuwa_patch_dll "$version_dir/launcher_main.dll" "$name"
+    or return 1
+    _wuwa_patch_dll "$version_dir/launcher_updater.dll" "$name"
+    or return 1
 end
 
 function _wuwa_launcher_download --description "Download the latest official Wuthering Waves CN launcher installer"
@@ -635,10 +960,18 @@ for key in ("primary", "secondary", "third"):
     end
     test -n "$installer_version"; and echo "$name: latest official installer version: $installer_version" >&2
 
+    if test -n "$installer_version"; and test -s "$dest"; and test -f "$dest.version"
+        if test (string trim -- (cat "$dest.version")) = "$installer_version"
+            echo "$name: using cached official installer ($installer_version): $dest" >&2
+            return 0
+        end
+    end
+
     for url in $urls
         _game_download_installer --name "$name" --url "$url" --dest "$dest"
         set -l dl_status $status
         if test $dl_status -eq 0
+            test -n "$installer_version"; and printf '%s\n' "$installer_version" >"$dest.version"
             return 0
         end
         if test $dl_status -eq 75
@@ -648,11 +981,13 @@ for key in ("primary", "secondary", "third"):
     return 1
 end
 
-# With no action flag this launches the launcher, applying the fix and swapping
-# the shared WuWa Saved directory first. --install, --patch, --restore and --kill
+# With no action flag this launches the launcher, self-healing game links,
+# WebView2 runtime, Wine registry workarounds, and DLL patches before swapping
+# the shared WuWa Saved directory. --install, --patch, --restore and --kill
 # each do only their own job and are exclusive. --install downloads the latest
-# official installer when no .exe path is given, then runs it in the prefix.
-# --restore undoes the DLL patch; the next launch reapplies it.
+# official installer (and caches KRWebViewRuntime) when needed, runs the
+# installer in the prefix, then applies all links and fixes automatically on
+# exit. --restore undoes the DLL patches; the next launch reapplies them.
 function _wuwa_launcher_run --description "Install, patch, restore, launch, or kill a Wuthering Waves launcher prefix"
     set -l name $argv[1]
     set -l prefix $argv[2]
@@ -683,7 +1018,7 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
     end
 
     if set -q _flag_patch
-        _wuwa_launcher_fix --name "$name" --prefix "$prefix" --launcher-dir "$launcher_dir" --proton "$proton"
+        _wuwa_launcher_fix --name "$name" --prefix "$prefix" --launcher-dir "$launcher_dir" --proton "$proton" --allow-missing-game
         return
     end
 
@@ -697,6 +1032,9 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
     set -l game_client_dir "$HOME/Games/.bin/wuwa/Client"
 
     if set -q _flag_install
+        set -l cache_home $XDG_CACHE_HOME
+        test -n "$cache_home"; or set cache_home $HOME/.cache
+
         set -l installer $_flag_install
         if test -z "$installer"; and test (count $argv) -ge 1; and string match -qir '\.exe$' -- $argv[1]
             set installer $argv[1]
@@ -704,8 +1042,6 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
         end
 
         if test -z "$installer"
-            set -l cache_home $XDG_CACHE_HOME
-            test -n "$cache_home"; or set cache_home $HOME/.cache
             # Keep the installer under $HOME: pressure-vessel isolates /tmp, so
             # umu-run cannot see files downloaded there.
             set installer "$cache_home/games/WutheringWavesLauncher.exe"
@@ -728,6 +1064,17 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
             echo "$name: installer not found at: $exe" >&2
             return 1
         end
+
+        # Pre-cache KRWebViewRuntime.zip in the foreground before detaching so
+        # post-install provisioning finishes immediately after the installer exits.
+        if not contains -- --wait $launch_args
+            set -l webview_zip "$cache_home/games/KRWebViewRuntime.zip"
+            if not test -s "$webview_zip"
+                _wuwa_webview_download "$webview_zip" "$name"
+                or return 1
+            end
+        end
+
         set cwd_args
         # Installers need no GameMode and can use the host's 64-bit libraries.
         set install_run_args --disable-gamemode --env PROTON_USE_WOW64=1
@@ -738,7 +1085,7 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
             echo "$name: launcher not found at: $exe (run '$name --install' first)" >&2
             return 1
         end
-        _wuwa_launcher_dll "$launcher_dir" "$name" >/dev/null
+        _wuwa_launcher_version_dir "$launcher_dir" "$name" >/dev/null
         or return 1
         if not test -d "$game_client_dir"
             echo "$name: game data not found at: $game_client_dir" >&2
@@ -748,7 +1095,11 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
 
     if not contains -- --wait $launch_args
         _game_detach $name $launch_args
-        return
+        set -l detach_status $status
+        if test $detach_status -eq 0; and set -q _flag_install
+            echo "$name: close the installer window once installation completes (do not click Launch); post-install link, WebView2, and patches run automatically"
+        end
+        return $detach_status
     end
 
     # Named here rather than left in $argv: argparse only keeps an unknown
@@ -776,6 +1127,24 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
             $session_args \
             $install_run_args \
             $argv
+        set -l install_status $status
+        if test $install_status -ne 0
+            return $install_status
+        end
+
+        set -l installed_dir $_flag_launcher_dir
+        test -z "$installed_dir"; and set installed_dir (_wuwa_launcher_dir "$prefix")
+        if not test -f "$installed_dir/launcher.exe"
+            echo "$name: installer exited without installing launcher.exe at: $installed_dir" >&2
+            return 1
+        end
+
+        _wuwa_launcher_fix \
+            --name "$name" \
+            --prefix "$prefix" \
+            --launcher-dir "$installed_dir" \
+            --proton "$proton" \
+            --allow-missing-game
         return
     end
 
@@ -802,13 +1171,15 @@ function wuwa_launcher_daily --description "Install, patch, restore, launch in l
     _wuwa_launcher_run wuwa_launcher_daily "$HOME/Games/wuwa_launcher_daily" "$HOME/Games/.config/wuwa_daily" $argv
 end
 
-function _game_download_installer --description "Download an official game launcher installer with flock"
-    argparse 'name=' 'url=' 'dest=' -- $argv
+function _game_download_installer --description "Download an official game archive or installer with flock"
+    argparse 'name=' 'url=' 'dest=' 'label=' -- $argv
     or return 1
 
     set -l name $_flag_name
     set -l url $_flag_url
     set -l dest $_flag_dest
+    set -l label "official installer"
+    test -n "$_flag_label"; and set label $_flag_label
     set -l cache_dir (path dirname -- "$dest")
     mkdir -p "$cache_dir"
     or return 1
@@ -826,7 +1197,7 @@ function _game_download_installer --description "Download an official game launc
         set dl_cmd curl -fL --progress-bar -o "$tmp" "$url"
     end
 
-    echo "$name: downloading official installer to: $dest" >&2
+    echo "$name: downloading $label to: $dest" >&2
     # Run directly in the foreground (not inside command substitution) so Ctrl-C
     # reaches the downloader immediately; flock prevents concurrent downloads.
     flock -n -E 75 "$lock" $dl_cmd
@@ -837,7 +1208,7 @@ function _game_download_installer --description "Download an official game launc
     end
     if test $dl_status -ne 0
         rm -f "$tmp" "$tmp.aria2"
-        echo "$name: failed to download installer" >&2
+        echo "$name: failed to download $label" >&2
         return $dl_status
     end
 
