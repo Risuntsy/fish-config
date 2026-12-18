@@ -1141,6 +1141,11 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
             echo "$name: game data not found at: $game_client_dir" >&2
             return 1
         end
+        set -l saved_lock "$game_client_dir/.wuwa-saved.lock"
+        if test -f "$saved_lock"; and not flock -n "$saved_lock" true 2>/dev/null
+            echo "$name: shared save directory is in use: $saved_dir (stop the other wuwa launcher first)" >&2
+            return 1
+        end
     end
 
     if not contains -- --wait $launch_args
