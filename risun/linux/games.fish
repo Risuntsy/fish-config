@@ -461,6 +461,50 @@ end
 # docs/wuwa-launcher.md). All are checked before every launch because a
 # launcher update ships a fresh DLL.
 # The launcher keeps each release in a version directory; use the newest.
+function _wuwa_launcher_dir --description "Resolve the Wuthering Waves / KuroGames launcher directory in a WINEPREFIX"
+    set -l prefix $argv[1]
+    if test -f "$prefix/system.reg"
+        set -l reg_paths (awk '
+            /^\[/ {
+                lc = tolower($0)
+                in_sec = (lc ~ /krinstall kurogames launcher\]/ || lc ~ /krinstall wuthering waves\]/)
+                next
+            }
+            in_sec && /^"(LauncherPath|InstallPath|InstallLocation)"=".*"$/ {
+                sub(/^"[^"]+"="/, "")
+                sub(/"$/, "")
+                if ($0 != "") print
+            }
+        ' "$prefix/system.reg")
+        for win_path in $reg_paths
+            set -l norm (string replace -a '\\\\' '/' -- "$win_path")
+            set norm (string replace -a '\\' '/' -- "$norm")
+            set norm (string trim -r -c '/' -- "$norm")
+            if set -l parts (string match -r '^([A-Za-z]):/(.*)$' -- "$norm")
+                set -l drive (string lower -- "$parts[2]")
+                set -l resolved (path resolve -- "$prefix/dosdevices/$drive:/$parts[3]")
+                if test -f "$resolved/launcher.exe"
+                    echo "$resolved"
+                    return 0
+                end
+            end
+        end
+    end
+
+    for candidate in \
+        "$prefix/drive_c/Program Files/KuroGames Launcher" \
+        "$prefix/drive_c/Program Files/Wuthering Waves" \
+        "$prefix/drive_c/KuroGames Launcher" \
+        "$prefix/drive_c/Wuthering Waves"
+        if test -f "$candidate/launcher.exe"
+            echo "$candidate"
+            return 0
+        end
+    end
+
+    echo "$prefix/drive_c/Program Files/KuroGames Launcher"
+end
+
 function _wuwa_launcher_dll --description "Print the newest launcher_main.dll path"
     set -l launcher_dir $argv[1]
     set -l name wuwa_launcher
@@ -622,7 +666,7 @@ function _wuwa_launcher_run --description "Install, patch, restore, launch, or k
         'install=?' 'patch' 'restore' 'kill' 'launcher-dir=' 'proton=' 'session-id=' -- $norm_args
     or return 1
 
-    set -l launcher_dir "$prefix/drive_c/Program Files/Wuthering Waves"
+    set -l launcher_dir (_wuwa_launcher_dir "$prefix")
     test -n "$_flag_launcher_dir"; and set launcher_dir $_flag_launcher_dir
 
     set -l proton $DEFAULT_GAME_PROTON
