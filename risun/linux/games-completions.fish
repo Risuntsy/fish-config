@@ -1,8 +1,8 @@
 # Loaded by risun/import.fish with the other Linux configuration files.
-for game in alice_in_cradle hypergryph_launcher hypergryph_launcher_daily naraka re1999 silver_palace wuwa wuwa_daily
+for game in alice_in_cradle hypergryph_launcher hypergryph_launcher_daily naraka re1999 silver_palace
     set -l labwc_only " (labwc only)"
     set -l headless_only " (headless labwc only)"
-    if contains -- $game hypergryph_launcher_daily wuwa_daily
+    if contains -- $game hypergryph_launcher_daily
         set labwc_only ""
         set headless_only " (headless only)"
     else
@@ -18,22 +18,17 @@ for game in alice_in_cradle hypergryph_launcher hypergryph_launcher_daily naraka
     complete -c $game -l disable-wayvnc -d "Disable wayVNC$headless_only"
 end
 
-for game in wuwa wuwa_daily
-    complete -c $game -l enable-dx11 -d "Enable DX11 mode"
-    complete -c $game -l disable-csharp -d "Leave the C# environment to the server"
-end
-
-for game in alice_in_cradle naraka wuwa wuwa_daily
+for game in alice_in_cradle naraka
     complete -c $game -s k -l kill -d "Kill the game's wineserver"
 end
 
 complete -c aic --wraps alice_in_cradle
 
-for game in aic alice_in_cradle naraka wineserver wuwa wuwa_daily
+for game in aic alice_in_cradle naraka wineserver
     complete -c {$game}_kill -f
 end
 
-for game in aic alice_in_cradle naraka wuwa wuwa_daily
+for game in aic alice_in_cradle naraka
     complete -c {$game}_kill -l proton -r -a 'dw ge' -d "Proton family (system first) or build directory"
 end
 
@@ -59,23 +54,35 @@ complete -c silver_palace -l install -d "Download and run the Silver Palace inst
 complete -c silver_palace -n "not $silver_palace_action" -s k -l kill -d "Kill the launcher's wineserver"
 complete -c silver_palace -l session-id -r -d "Register the nested labwc session by ID"
 
-# wuwa_launcher: one action at a time; plain launch accepts the usual game flags.
+# wuwa_launcher / wuwa_launcher_daily: one action at a time; plain launch accepts the usual game flags.
 set -l wuwa_launcher_action '__fish_seen_argument -l install -l patch -l restore -s k -l kill'
-complete -c wuwa_launcher -f
-# No condition on --install: it would also hide the .exe paths after the flag.
-complete -c wuwa_launcher -l install -d "Run a Wuthering Waves installer .exe in the launcher prefix" \
-    -r -F -a '(__fish_complete_suffix .exe)'
-complete -c wuwa_launcher -n "not $wuwa_launcher_action" -l patch -d "Apply the WebView2, WPF, and launcher_main.dll fixes only"
-complete -c wuwa_launcher -n "not $wuwa_launcher_action" -l restore -d "Restore the unpatched launcher_main.dll"
-complete -c wuwa_launcher -n "not $wuwa_launcher_action" -s k -l kill -d "Kill the launcher's wineserver"
-complete -c wuwa_launcher -l proton -r -a 'dw ge' -d "Proton family (system first) or build directory"
-complete -c wuwa_launcher -n '__fish_not_contain_opt -s k kill' -l launcher-dir -r -a '(__fish_complete_directories)' \
-    -d "Launcher install directory"
-complete -c wuwa_launcher -n '__fish_not_contain_opt -s k patch restore kill' -l disable-gamemode -d "Disable GameMode"
-complete -c wuwa_launcher -n '__fish_not_contain_opt -s k patch restore kill' -l enable-mangohud -d "Enable MangoHud"
-complete -c wuwa_launcher -n '__fish_not_contain_opt -s k patch restore kill' -l labwc -d "Run inside a nested labwc session"
-complete -c wuwa_launcher -n '__fish_not_contain_opt -s k patch restore kill' -l headless -d "Use the headless WLR backend and start wayVNC (labwc only)"
-complete -c wuwa_launcher -n '__fish_not_contain_opt -s k patch restore kill' -l disable-wayvnc -d "Disable wayVNC (headless labwc only)"
-complete -c wuwa_launcher -l wait -d "Run in the foreground instead of detaching"
+for launcher in wuwa_launcher wuwa_launcher_daily
+    set -l labwc_only " (labwc only)"
+    set -l headless_only " (headless labwc only)"
+    if test "$launcher" = wuwa_launcher_daily
+        set labwc_only ""
+        set headless_only " (headless only)"
+    end
+
+    complete -c $launcher -f
+    # No condition on --install: it would also hide the .exe paths after the flag.
+    complete -c $launcher -l install -d "Run a Wuthering Waves installer .exe in the launcher prefix" \
+        -r -F -a '(__fish_complete_suffix .exe)'
+    complete -c $launcher -n "not $wuwa_launcher_action" -l patch -d "Apply the WebView2, WPF, and launcher_main.dll fixes only"
+    complete -c $launcher -n "not $wuwa_launcher_action" -l restore -d "Restore the unpatched launcher_main.dll"
+    complete -c $launcher -n "not $wuwa_launcher_action" -s k -l kill -d "Kill the launcher's wineserver"
+    complete -c $launcher -l proton -r -a 'dw ge' -d "Proton family (system first) or build directory"
+    complete -c $launcher -n '__fish_not_contain_opt -s k kill' -l launcher-dir -r -a '(__fish_complete_directories)' \
+        -d "Launcher install directory"
+    if test "$launcher" != wuwa_launcher_daily
+        complete -c $launcher -n '__fish_not_contain_opt -s k patch restore kill' -l disable-gamemode -d "Disable GameMode"
+        complete -c $launcher -n '__fish_not_contain_opt -s k patch restore kill' -l labwc -d "Run inside a nested labwc session"
+    end
+    complete -c $launcher -n '__fish_not_contain_opt -s k patch restore kill' -l enable-mangohud -d "Enable MangoHud"
+    complete -c $launcher -n '__fish_not_contain_opt -s k patch restore kill' -l session-id -r -d "Register the nested labwc session by ID$labwc_only"
+    complete -c $launcher -n '__fish_not_contain_opt -s k patch restore kill' -l headless -d "Use the headless WLR backend and start wayVNC$labwc_only"
+    complete -c $launcher -n '__fish_not_contain_opt -s k patch restore kill' -l disable-wayvnc -d "Disable wayVNC$headless_only"
+    complete -c $launcher -l wait -d "Run in the foreground instead of detaching"
+end
 complete -c symphonic_rain -s k -l kill -d "Kill the game's wineserver"
 complete -c symphonic_rain -l wait -d "Run in the foreground instead of detaching"

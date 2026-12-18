@@ -26,11 +26,11 @@ function _game_detach --description "Rerun a game launcher with --wait, detached
     set -l log $log_dir/$name.log
     set -l lock $log_dir/$name.lock
     set -l cmd (string join -- ' ' (string escape -- $argv[1] --wait $argv[2..]))
-    set -l log_escaped (string escape -- $log)
 
     # Hold the lock across setsid --fork so the detached session owns it until exit;
-    # redirect inside the child so a rejected launch never truncates the active log.
-    flock -n -E 75 "$lock" setsid --fork fish --command "$cmd >$log_escaped 2>&1" </dev/null
+    # redirect inside the child before execing fish so a rejected launch never truncates
+    # the active log and stderr from fish command substitutions never leaks to the terminal.
+    flock -n -E 75 "$lock" setsid --fork sh -c 'exec >"$1" 2>&1; exec fish --command "$2"' _ "$log" "$cmd" </dev/null
     set -l detach_status $status
     if test $detach_status -eq 75
         echo "$name: already running (lock: $lock)" >&2
@@ -337,7 +337,7 @@ function _wuwa_symlink_saved --description "Symlink WuWa Config, DeviceSaved, an
         # Launching with the link missing would write saves into the game
         # directory instead of the config base, so bail out loudly.
         if not ln -s "$source" "$target"
-            echo "wuwa: failed to link $target -> $source" >&2
+            echo "wuwa_launcher: failed to link $target -> $source" >&2
             return 1
         end
     end
@@ -374,7 +374,7 @@ function _wuwa_with_saved --description "Hold the shared WuWa save-directory loc
     # The open descriptor holds the lock through both launch and restoration.
     begin
         if not flock --nonblock 9
-            echo "wuwa: shared save directory is in use: $saved_dir" >&2
+            echo "wuwa_launcher: shared save directory is in use: $saved_dir" >&2
             return 1
         end
 
@@ -388,115 +388,9 @@ function _wuwa_with_saved --description "Hold the shared WuWa save-directory loc
     end 9>"$lock_dir/.wuwa-saved.lock"
 end
 
-function _wuwa_run --description "Launch Wuthering Waves with a swapped save directory"
-    argparse --ignore-unknown 'config-base=' 'disable-csharp' 'session-id=' -- $argv
-    or return 1
-
-    # Named here rather than left in $argv: argparse only keeps an unknown
-    # option and its value adjacent by luck, and _game_run would then read the
-    # wrong token as the ID.
-    set -l session_args
-    set -q _flag_session_id; and set session_args --session-id "$_flag_session_id"
-
-    set -l saved_dir "$HOME/Games/.bin/wuwa/Client/Saved"
-
-    # Left alone, the C# (Sharphereal) environment is picked server-side by a
-    # gray rollout keyed on the device id. Force it on; --disable-csharp passes
-    # no switch at all and hands the choice back to the server.
-    set -l csharp_args -ForceEnableCSharpEnvironment
-    set -q _flag_disable_csharp; and set csharp_args
-
-    _wuwa_with_saved --saved-dir "$saved_dir" --config-base "$_flag_config_base" -- \
-        _game_run \
-        --name wuwa \
-        --exe "$HOME/Games/.bin/wuwa/Wuthering Waves.exe" \
-        --cwd "$HOME/Games/.bin/wuwa" \
-        --gameid umu-3513350 \
-        $session_args \
-        $argv \
-        -krqlv=hd \
-        $csharp_args
-end
-
-function wuwa --description "Launch or stop Wuthering Waves via umu-run"
-    set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
-    argparse --ignore-unknown \
-        'kill' \
-        'proton=' \
-        'enable-dx11' \
-        -- $norm_args
-    or return 1
-
-    set -l proton_args
-    test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
-
-    if set -q _flag_kill
-        _game_kill --prefix "$HOME/Games/wuwa" $proton_args
-        return
-    end
-
-    if not contains -- --wait $launch_args
-        _game_detach wuwa $launch_args
-        return
-    end
-
-    # dx11 is off by default here
-    set -l dx11_args
-    set -q _flag_enable_dx11; and set dx11_args -dx11
-
-    _wuwa_run --config-base "$HOME/Games/.config/wuwa" \
-        --prefix "$HOME/Games/wuwa" \
-        $proton_args \
-        $argv \
-        $dx11_args
-end
-
-function wuwa_daily --description "Launch or stop Wuthering Waves daily inside a labwc session"
-    set -l launch_args $argv
-    set -l norm_args (_game_normalize_kill_flag $argv | string split0)
-    argparse --ignore-unknown \
-        'kill' \
-        'proton=' \
-        'enable-dx11' \
-        'session-id=' \
-        -- $norm_args
-    or return 1
-
-    set -l proton_args
-    test -n "$_flag_proton"; and set proton_args --proton "$_flag_proton"
-
-    if set -q _flag_kill
-        _game_kill --prefix "$HOME/Games/wuwa_daily" $proton_args
-        return
-    end
-
-    if not contains -- --wait $launch_args
-        _game_detach wuwa_daily $launch_args
-        return
-    end
-
-    # dx11 is off by default here
-    set -l dx11_args
-    set -q _flag_enable_dx11; and set dx11_args -dx11
-
-    # Registering is opt-in: without an ID the session is anonymous, exactly as
-    # before. Pass one to make it reachable through `game_session <id>`.
-    set -l session_args
-    set -q _flag_session_id; and set session_args --session-id "$_flag_session_id"
-
-    _wuwa_run --config-base "$HOME/Games/.config/wuwa_daily" \
-        --prefix "$HOME/Games/wuwa_daily" \
-        --labwc \
-        --disable-wayland \
-        $proton_args \
-        $session_args \
-        $argv \
-        $dx11_args
-end
-
-# Test whether the official Wuthering Waves launcher runs under Proton. It lives in its own
-# prefix so a broken install cannot touch the real wuwa prefix or its saves.
+# Run the official Wuthering Waves launcher under Proton (desktop and daily
+# labwc prefixes are kept separate, sharing $HOME/Games/.bin/wuwa via symlinks
+# and swapping Client/Saved through _wuwa_with_saved).
 # Run the downloaded installer once with --install, then launch without it.
 #
 # Out of the box the launcher window never opens under Wine, and the WPF
@@ -508,31 +402,52 @@ end
 # launcher update ships a fresh DLL.
 # The launcher keeps each release in a version directory; use the newest.
 function _wuwa_launcher_dll --description "Print the newest launcher_main.dll path"
-    set -l version_dir (path filter -d $argv[1]/*.*.*.* | sort -V | tail -n1)
+    set -l launcher_dir $argv[1]
+    set -l name wuwa_launcher
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    set -l version_dir (path filter -d "$launcher_dir"/*.*.*.* | sort -V | tail -n1)
     if test -z "$version_dir"
-        echo "wuwa_launcher: no version directory in: $argv[1]" >&2
+        echo "$name: no version directory in: $launcher_dir" >&2
         return 1
     end
-    echo "$version_dir/launcher_main.dll"
+    set -l dll "$version_dir/launcher_main.dll"
+    if not test -f "$dll"
+        echo "$name: launcher_main.dll not found at: $dll" >&2
+        return 1
+    end
+    echo "$dll"
 end
 
 function _wuwa_launcher_restore --description "Restore launcher_main.dll from its .bak"
-    set -l dll (_wuwa_launcher_dll $argv[1])
+    set -l launcher_dir $argv[1]
+    set -l name wuwa_launcher
+    test (count $argv) -ge 2; and set name $argv[2]
+
+    set -l dll (_wuwa_launcher_dll "$launcher_dir" "$name")
     or return 1
-    if not test -f $dll.bak
-        echo "wuwa_launcher: no backup to restore at: $dll.bak" >&2
+    if not test -f "$dll.bak"
+        echo "$name: no backup to restore at: $dll.bak" >&2
         return 1
     end
-    mv -f $dll.bak $dll
+    mv -f "$dll.bak" "$dll"
     or return 1
-    echo "wuwa_launcher: restored $dll"
+    echo "$name: restored $dll"
 end
 
 function _wuwa_launcher_fix --description "Apply the WebView2, WPF, and launcher_main.dll workarounds"
-    argparse 'prefix=' 'launcher-dir=' 'proton=' -- $argv
+    argparse 'name=' 'prefix=' 'launcher-dir=' 'proton=' -- $argv
     or return 1
 
+    set -l name wuwa_launcher
+    test -n "$_flag_name"; and set name $_flag_name
     set -l prefix $_flag_prefix
+
+    # Verify launcher files first so missing data fails immediately without
+    # initializing an empty Wine prefix or modifying registry entries.
+    set -l dll (_wuwa_launcher_dll "$_flag_launcher_dir" "$name")
+    or return 1
+
     set -l proton ""
 
     set -l key 'Software\\\\Wine\\\\AppDefaults\\\\msedgewebview2.exe'
@@ -543,7 +458,7 @@ function _wuwa_launcher_fix --description "Apply the WebView2, WPF, and launcher
             umu-run reg add 'HKCU\Software\Wine\AppDefaults\msedgewebview2.exe' \
             /v Version /d win7 /f
         or begin
-            echo "wuwa_launcher: failed to set the WebView2 Windows version" >&2
+            echo "$name: failed to set the WebView2 Windows version" >&2
             return 1
         end
     end
@@ -557,41 +472,44 @@ function _wuwa_launcher_fix --description "Apply the WebView2, WPF, and launcher
             umu-run reg add 'HKCU\Software\Microsoft\Avalon.Graphics' \
             /v DisableHWAcceleration /t REG_DWORD /d 1 /f
         or begin
-            echo "wuwa_launcher: failed to disable WPF hardware acceleration" >&2
+            echo "$name: failed to disable WPF hardware acceleration" >&2
             return 1
         end
     end
 
-    set -l dll (_wuwa_launcher_dll $_flag_launcher_dir)
-    or return 1
-    if not grep -qa (printf '\x12AllowsTransparency') $dll
+    if not grep -qa (printf '\x12AllowsTransparency') "$dll"
         return 0
     end
 
     # Same-length replacement, so perl does what the guide uses bbe for. The
     # pattern only matches an unpatched DLL, so the .bak is always pristine.
-    cp -f $dll $dll.bak
+    cp -f "$dll" "$dll.bak"
     or return 1
-    if not perl -0777 -pe 's/\x12AllowsTransparency/\x09IsEnabled\x1bA\x00\x03AAAAA/g' $dll.bak >$dll
-        cp -f $dll.bak $dll
-        echo "wuwa_launcher: failed to patch $dll" >&2
+    if not perl -0777 -pe 's/\x12AllowsTransparency/\x09IsEnabled\x1bA\x00\x03AAAAA/g' "$dll.bak" >"$dll"
+        cp -f "$dll.bak" "$dll"
+        echo "$name: failed to patch $dll" >&2
         return 1
     end
-    echo "wuwa_launcher: patched $dll"
+    echo "$name: patched $dll"
 end
 
-# With no action flag this launches the launcher, applying the fix first.
-# --install, --patch, --restore and --kill each do only their own job and are
-# exclusive. --restore undoes the DLL patch; the next launch reapplies it.
-function wuwa_launcher --description "Install, patch, restore, launch, or kill the official Wuthering Waves launcher"
+# With no action flag this launches the launcher, applying the fix and swapping
+# the shared WuWa Saved directory first. --install, --patch, --restore and --kill
+# each do only their own job and are exclusive. --restore undoes the DLL patch;
+# the next launch reapplies it.
+function _wuwa_launcher_run --description "Install, patch, restore, launch, or kill a Wuthering Waves launcher prefix"
+    set -l name $argv[1]
+    set -l prefix $argv[2]
+    set -l config_base $argv[3]
+    set -e argv[1..3]
+
     # argparse consumes the flags; keep them for the detached rerun.
     set -l launch_args $argv
     set -l norm_args (_game_normalize_kill_flag $argv | string split0)
     argparse --ignore-unknown --exclusive install,patch,restore,kill \
-        'install=' 'patch' 'restore' 'kill' 'launcher-dir=' 'proton=' -- $norm_args
+        'install=' 'patch' 'restore' 'kill' 'launcher-dir=' 'proton=' 'session-id=' -- $norm_args
     or return 1
 
-    set -l prefix "$HOME/Games/wuwa_launcher"
     set -l launcher_dir "$prefix/drive_c/Program Files/Wuthering Waves"
     test -n "$_flag_launcher_dir"; and set launcher_dir $_flag_launcher_dir
 
@@ -604,53 +522,102 @@ function wuwa_launcher --description "Install, patch, restore, launch, or kill t
     end
 
     if set -q _flag_restore
-        _wuwa_launcher_restore "$launcher_dir"
+        _wuwa_launcher_restore "$launcher_dir" "$name"
         return
     end
 
     if set -q _flag_patch
-        _wuwa_launcher_fix --prefix "$prefix" --launcher-dir "$launcher_dir" --proton "$proton"
-        return
-    end
-
-    if not contains -- --wait $launch_args
-        _game_detach wuwa_launcher $launch_args
+        _wuwa_launcher_fix --name "$name" --prefix "$prefix" --launcher-dir "$launcher_dir" --proton "$proton"
         return
     end
 
     set -l exe "$launcher_dir/launcher.exe"
     set -l cwd_args --cwd "$launcher_dir"
     set -l install_run_args
+    set -l saved_dir "$HOME/Games/.bin/wuwa/Client/Saved"
+    set -l game_client_dir "$HOME/Games/.bin/wuwa/Client"
+
     if test -n "$_flag_install"
-        set exe (path resolve -- $_flag_install)
+        set exe (path resolve -- "$_flag_install")
+        if not test -f "$exe"
+            echo "$name: installer not found at: $exe" >&2
+            return 1
+        end
         set cwd_args
         # Installers need no GameMode and can use the host's 64-bit libraries.
         set install_run_args --disable-gamemode --env PROTON_USE_WOW64=1
     else
-        _wuwa_launcher_fix --prefix "$prefix" --launcher-dir "$launcher_dir" --proton "$proton"
+        # Validate launcher and game data before detaching so a missing install
+        # fails synchronously instead of spawning a background process or prefix.
+        if not test -f "$exe"
+            echo "$name: launcher not found at: $exe (run '$name --install <installer.exe>' first)" >&2
+            return 1
+        end
+        _wuwa_launcher_dll "$launcher_dir" "$name" >/dev/null
         or return 1
+        if not test -d "$game_client_dir"
+            echo "$name: game data not found at: $game_client_dir" >&2
+            return 1
+        end
     end
+
+    _game_resolve_proton "$proton" >/dev/null
+    or return 1
+
+    if not contains -- --wait $launch_args
+        _game_detach $name $launch_args
+        return
+    end
+
+    # Named here rather than left in $argv: argparse only keeps an unknown
+    # option and its value adjacent by luck, and _game_run would then read the
+    # wrong token as the ID.
+    set -l session_args
+    set -q _flag_session_id; and set session_args --session-id "$_flag_session_id"
 
     # The launcher UI is a WebView2 page. Under Proton's Wayland driver it
     # loads and runs (its log shows the page and background video playing) but
     # the window stays black, so always use X11.
-    _game_run \
-        --name wuwa_launcher \
+    set -l run_args --gameid umu-3513350 --disable-wayland
+    if test "$name" = wuwa_launcher_daily
+        set -a run_args --labwc
+    end
+
+    if test -n "$_flag_install"
+        _game_run \
+            --name "$name" \
+            --exe "$exe" \
+            --prefix "$prefix" \
+            --proton "$proton" \
+            $cwd_args \
+            $run_args \
+            $session_args \
+            $install_run_args \
+            $argv
+        return
+    end
+
+    _wuwa_launcher_fix --name "$name" --prefix "$prefix" --launcher-dir "$launcher_dir" --proton "$proton"
+    or return 1
+
+    _wuwa_with_saved --saved-dir "$saved_dir" --config-base "$config_base" -- \
+        _game_run \
+        --name "$name" \
         --exe "$exe" \
         --prefix "$prefix" \
         --proton "$proton" \
-        --disable-wayland \
         $cwd_args \
-        $install_run_args \
+        $run_args \
+        $session_args \
         $argv
 end
 
-function wuwa_kill --description "Stop Wuthering Waves by killing its wineserver"
-    _game_kill --prefix "$HOME/Games/wuwa" $argv
+function wuwa_launcher --description "Install, patch, restore, launch, or kill the official Wuthering Waves launcher"
+    _wuwa_launcher_run wuwa_launcher "$HOME/Games/wuwa_launcher" "$HOME/Games/.config/wuwa" $argv
 end
 
-function wuwa_daily_kill --description "Stop Wuthering Waves daily by killing its wineserver"
-    _game_kill --prefix "$HOME/Games/wuwa_daily" $argv
+function wuwa_launcher_daily --description "Install, patch, restore, launch in labwc, or kill the daily Wuthering Waves launcher"
+    _wuwa_launcher_run wuwa_launcher_daily "$HOME/Games/wuwa_launcher_daily" "$HOME/Games/.config/wuwa_daily" $argv
 end
 
 function _game_download_installer --description "Download an official game launcher installer with flock"
