@@ -499,10 +499,13 @@ end
 # prefix so a broken install cannot touch the real wuwa prefix or its saves.
 # Run the downloaded installer once with --install, then launch without it.
 #
-# Out of the box the launcher window never opens under Wine. The workaround
-# (github.com/timetetng/wutheringwaves-cli-manager docs/wuwa-launcher.md) is to
-# report Windows 7 to WebView2 and binary-patch launcher_main.dll. Both are
-# checked before every launch because a launcher update ships a fresh DLL.
+# Out of the box the launcher window never opens under Wine, and the WPF
+# updater crashes in DXVK D3D9 (CreateOffscreenPlainSurface self-copying a
+# read-only user memory pointer). The workarounds are to report Windows 7 to
+# WebView2, force WPF software rendering via Avalon.Graphics, and binary-patch
+# launcher_main.dll (github.com/timetetng/wutheringwaves-cli-manager
+# docs/wuwa-launcher.md). All are checked before every launch because a
+# launcher update ships a fresh DLL.
 # The launcher keeps each release in a version directory; use the newest.
 function _wuwa_launcher_dll --description "Print the newest launcher_main.dll path"
     set -l version_dir (path filter -d $argv[1]/*.*.*.* | sort -V | tail -n1)
@@ -525,21 +528,36 @@ function _wuwa_launcher_restore --description "Restore launcher_main.dll from it
     echo "wuwa_launcher: restored $dll"
 end
 
-function _wuwa_launcher_fix --description "Apply the WebView2 and launcher_main.dll workarounds"
+function _wuwa_launcher_fix --description "Apply the WebView2, WPF, and launcher_main.dll workarounds"
     argparse 'prefix=' 'launcher-dir=' 'proton=' -- $argv
     or return 1
 
     set -l prefix $_flag_prefix
+    set -l proton ""
 
     set -l key 'Software\\\\Wine\\\\AppDefaults\\\\msedgewebview2.exe'
     if not grep -qF "[$key]" "$prefix/user.reg" 2>/dev/null
-        set -l proton (_game_resolve_proton "$_flag_proton")
+        set proton (_game_resolve_proton "$_flag_proton")
         or return 1
         env WINEPREFIX=$prefix PROTONPATH=$proton \
             umu-run reg add 'HKCU\Software\Wine\AppDefaults\msedgewebview2.exe' \
             /v Version /d win7 /f
         or begin
             echo "wuwa_launcher: failed to set the WebView2 Windows version" >&2
+            return 1
+        end
+    end
+
+    if not grep -qF '"DisableHWAcceleration"=dword:00000001' "$prefix/user.reg" 2>/dev/null
+        if test -z "$proton"
+            set proton (_game_resolve_proton "$_flag_proton")
+            or return 1
+        end
+        env WINEPREFIX=$prefix PROTONPATH=$proton \
+            umu-run reg add 'HKCU\Software\Microsoft\Avalon.Graphics' \
+            /v DisableHWAcceleration /t REG_DWORD /d 1 /f
+        or begin
+            echo "wuwa_launcher: failed to disable WPF hardware acceleration" >&2
             return 1
         end
     end
