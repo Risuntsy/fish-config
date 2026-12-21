@@ -1,16 +1,15 @@
-# Defines a pair of editor shortcuts for one path:
+# Defines a VS Code shortcut for one path:
 #   code_<prefix>_<name>   ->  code <path> [--profile <code-profile>]
-#   zed_<prefix>_<name>    ->  zed <path>
 #
-#   --name             suffix of the generated function names (required)
+#   --name             suffix of the generated function name (required)
 #   --path             path to open (required unless --path-command)
 #   --path-command     command run at call time to produce the path
-#   --code-profile     profile passed to code only
-#   --prefix           namespace of the function names, default "config"
+#   --code-profile     profile passed to code
+#   --prefix           namespace of the function name, default "config"
 #   --require-command  bail out when that command is missing
 #   --require-path     bail out when the path does not exist
 #   --mkdir            create the path before opening it
-function _define_config_shortcut --description "Define code_<prefix>_<name> and zed_<prefix>_<name> for a path"
+function _define_config_shortcut --description "Define code_<prefix>_<name> for a path"
     argparse name= path= path-command= code-profile= prefix= require-command= require-path mkdir -- $argv
     or return 1
 
@@ -29,8 +28,6 @@ function _define_config_shortcut --description "Define code_<prefix>_<name> and 
         set prefix $_flag_prefix
     end
 
-    # Both functions share the same guards and path resolution, so build that
-    # part once and paste it into each body.
     set -l body
 
     if test -n "$_flag_require_command"
@@ -73,11 +70,6 @@ function _define_config_shortcut --description "Define code_<prefix>_<name> and 
 function code_$suffix --description \"Open the $_flag_name $prefix in code\"
 $prelude
     code \$path$profile \$argv
-end
-
-function zed_$suffix --description \"Open the $_flag_name $prefix in zed\"
-$prelude
-    zed \$path \$argv
 end
 "
 end
@@ -175,11 +167,6 @@ if _is_linux
         --path ~/.local/share/fcitx5/rime/ \
         --require-path \
         --code-profile web
-
-    # Older name kept around: the zed shortcut used to be zed_config_fcitx.
-    function zed_config_fcitx --description "Alias of zed_config_fcitx_rime"
-        zed_config_fcitx_rime $argv
-    end
 end
 
 _define_config_shortcut \
@@ -233,9 +220,4 @@ _define_config_shortcut \
     --prefix note \
     --name private \
     --path ~/Documents/ObsidianVault/Private \
-    --code-profile web
-
-_define_config_shortcut \
-    --name zed \
-    --path ~/.config/zed \
     --code-profile web
